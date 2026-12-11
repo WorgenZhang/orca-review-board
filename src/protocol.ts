@@ -19,6 +19,8 @@ export interface LiveSession {
   activeChildCount?: number
   /** True when this session is a dispatched subordinate worker whose coordinator session is still live. */
   hasLiveParent?: boolean
+  /** Direct parent session id when this session is orchestrated/delegated under another live session. */
+  parentSessionId?: string
   /** Bot name when this session belongs to an Orca Bot (from worktree ps `bot` / `repo === 'Bots'`). */
   botName?: string
   /** Activity/tab title reported by Orca worktree ps (may differ from conversationName on Bot home chats). */
@@ -60,6 +62,8 @@ export interface ReviewCard {
   needsDecision: boolean
   activeChildCount: number
   waitingForChildren: boolean
+  /** Direct parent card/session id when nested under a parent task in「进行中」. */
+  parentId?: string
   delegatedReviewerName?: string
   worktreeId: string
   workspace: string

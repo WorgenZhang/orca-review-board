@@ -285,9 +285,11 @@ type RawPsAgent = {
   parentPaneKey?: string | null
   state?: string
   prompt?: string | null
+  taskTitle?: string | null
+  displayName?: string | null
   stateStartedAt?: number | null
   children?: RawPsChild[]
-  activity?: { title?: string | null } | null
+  activity?: { title?: string | null; childOf?: string | null } | null
 }
 
 type RawPsWorktree = {
@@ -540,15 +542,32 @@ export function applyWorktreeHierarchy(
     return extractedId ? sessionById.get(extractedId) : undefined
   }
 
+  const getParentPaneKey = (ps: RawPsAgent | undefined): string | null => {
+    const raw = (ps?.parentPaneKey || ps?.activity?.childOf || '').trim()
+    return raw || null
+  }
+
   // Pick a Bot's Home Chat when a handle only specifies `bot:<name>` without an explicit chat/session id.
   const resolveBotHome = (botName: string): LiveSession | undefined => {
     const list = sessionsByBotName.get(botName.trim().toLowerCase())
     if (!list || list.length === 0) return undefined
     if (list.length === 1) return list[0]
+    const topLevel = list.filter((s) => {
+      const sid = bareSessionId(s.id)
+      const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+      return !getParentPaneKey(ps)
+    })
+    const pool = topLevel.length > 0 ? topLevel : list
     return (
-      list.find((s) => s.title.trim().toLowerCase() === botName.trim().toLowerCase()) ??
-      list.find((s) => /主聊天|Home Chat/i.test(s.title)) ??
-      list[0]
+      pool.find((s) => {
+        const sid = bareSessionId(s.id)
+        const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
+        const actTitle = (ps?.activity?.title || '').trim()
+        return actTitle === 'Home' || /主聊天|Home Chat/i.test(actTitle)
+      }) ??
+      pool.find((s) => s.title.trim().toLowerCase() === botName.trim().toLowerCase()) ??
+      pool.find((s) => /主聊天|Home Chat/i.test(s.title)) ??
+      pool[0]
     )
   }
 
@@ -706,19 +725,21 @@ export function applyWorktreeHierarchy(
     return resolvedBotById.get(bareSessionId(target.id)) || target.title || target.workspace || undefined
   }
 
-  // Build parentPaneKey ancestry helper so coordinator <-> subordinate direction is always respected.
+  // Build parentPaneKey / activity.childOf ancestry helper so coordinator <-> subordinate direction is always respected.
   const isParentPaneDescendant = (childId: string, ancestorId: string): boolean => {
     const child = sessionById.get(childId)
     const anc = sessionById.get(ancestorId)
     if (!child || !anc) return false
     const ancPane = anc.paneKey || psBySessionId.get(ancestorId)?.paneKey || ''
     const visited = new Set<string>()
-    let cur: string | null = (child.paneKey ? psByPane.get(child.paneKey) : psBySessionId.get(childId))?.parentPaneKey || null
+    let cur: string | null = getParentPaneKey(
+      (child.paneKey ? psByPane.get(child.paneKey) : undefined) ?? psBySessionId.get(childId)
+    )
     while (cur && !visited.has(cur)) {
       if ((ancPane && cur === ancPane) || extractSessionIdFromPaneKey(cur) === ancestorId) return true
       visited.add(cur)
       const nextPs = psByPane.get(cur) ?? (extractSessionIdFromPaneKey(cur) ? psBySessionId.get(extractSessionIdFromPaneKey(cur)) : undefined)
-      cur = nextPs?.parentPaneKey || null
+      cur = getParentPaneKey(nextPs)
     }
     return false
   }
@@ -906,10 +927,14 @@ export function applyWorktreeHierarchy(
     }
   }
 
+  // Track active upstream delegation & non-stale launch targets for deterministic direct parent resolution.
+  const activeUpstreamParentById = new Map<string, LiveSession>()
+  const activeLaunchParentById = new Map<string, LiveSession>()
+
   for (const s of sessions) {
     const sid = bareSessionId(s.id)
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
-    const parentPane = ps?.parentPaneKey || null
+    const parentPane = getParentPaneKey(ps)
     if (parentPane) {
       const parentSess = sessionFromPaneKey(parentPane)
       if (parentSess) addParentEdge(sid, bareSessionId(parentSess.id))
@@ -942,6 +967,7 @@ export function applyWorktreeHierarchy(
         (Boolean(parsed) || supervisedWorkerIds.has(sid) || !stateStartedAt || stateStartedAt <= inDeleg.ts + 15_000)
       ) {
         addParentEdge(sid, bareSessionId(inDeleg.from.id))
+        activeUpstreamParentById.set(sid, inDeleg.from)
       }
     }
 
@@ -960,6 +986,7 @@ export function applyWorktreeHierarchy(
       )
       if (!targetMovedOnToNewHumanTurn) {
         addParentEdge(sid, targetId)
+        activeLaunchParentById.set(sid, launchTarget)
       }
     }
   }
@@ -998,7 +1025,7 @@ export function applyWorktreeHierarchy(
     const directChildren = directChildrenById.get(sid) ?? 0
     const delegatedDescendants = activeDescendantsById.get(sid)?.size ?? 0
     const unreadPending = unreadDelegationsBySender.get(sid) ?? 0
-    const parentPane = ps?.parentPaneKey || null
+    const parentPane = getParentPaneKey(ps)
     const parentSess = parentPane ? sessionFromPaneKey(parentPane) : undefined
     const runParentSess = liveRunParentBySession.get(sid)
     const hasLiveParent = Boolean(
@@ -1007,6 +1034,12 @@ export function applyWorktreeHierarchy(
     const isSupervisedWorker = supervisedWorkerIds.has(sid)
     const botName = resolvedBotById.get(sid)
     const activityTitle = (ps?.activity?.title || '').trim() || undefined
+    const psTaskTitle = ((ps?.taskTitle || ps?.displayName) || '').trim()
+    const baseTitle = (s.title || '').trim()
+    const resolvedTitle =
+      psTaskTitle && (!baseTitle || baseTitle === '未命名对话' || baseTitle === s.workspace || (botName && baseTitle === botName))
+        ? psTaskTitle
+        : s.title
     const prompt = (ps?.prompt ?? s.prompt ?? '').trim() || undefined
     const stateStartedAt =
       typeof ps?.stateStartedAt === 'number' && Number.isFinite(ps.stateStartedAt)
@@ -1023,6 +1056,16 @@ export function applyWorktreeHierarchy(
       promptRequester && !(parsed?.mailType === 'question' && isKnownSubordinate(bareSessionId(promptRequester.id), sid))
         ? promptRequester
         : undefined
+    const fallbackParentId = [...(parentIdsByChild.get(sid) ?? [])].find((pid) => pid !== sid && sessionById.has(pid))
+    const directParentSess =
+      (parentSess && bareSessionId(parentSess.id) !== sid ? parentSess : undefined) ??
+      (validPromptRequester && bareSessionId(validPromptRequester.id) !== sid ? validPromptRequester : undefined) ??
+      (runParentSess && bareSessionId(runParentSess.id) !== sid ? runParentSess : undefined) ??
+      activeLaunchParentById.get(sid) ??
+      activeUpstreamParentById.get(sid) ??
+      (fallbackParentId ? sessionById.get(fallbackParentId) : undefined)
+    const parentSessionId = directParentSess && directParentSess.id !== s.id ? directParentSess.id : undefined
+
     const delegatedReviewerName =
       labelForSession(validPromptRequester) ??
       labelForSession(launchTarget) ??
@@ -1036,9 +1079,11 @@ export function applyWorktreeHierarchy(
 
     return {
       ...s,
+      title: resolvedTitle,
       paneKey,
       activeChildCount: directChildren + delegatedDescendants + unreadPending,
       hasLiveParent,
+      ...(parentSessionId ? { parentSessionId } : {}),
       ...(isSupervisedWorker ? { isSupervisedWorker: true } : {}),
       ...(launchTarget
         ? { isAgentLaunchedDelegation: true, delegatedLaunchTargetSessionId: launchTarget.id }

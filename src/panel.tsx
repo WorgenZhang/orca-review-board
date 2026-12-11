@@ -27,6 +27,7 @@ import {
   type PanelContext
 } from 'orca'
 import type { BoardSnapshot, ReviewCard, WorkspaceScopeSetting } from './protocol'
+import { buildWorkingTree, countWorkingTreeCards, type WorkingTreeNode } from './state'
 
 const ALL_WORKSPACES = '__all__'
 const FOCUSED_WORKSPACE = '__focused__'
@@ -35,6 +36,7 @@ const board = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(true)
 const workspaceFilter = atom<string>('workspaceFilter', ALL_WORKSPACES, { persist: 'plugin' })
 const lastSettingsScope = atom<WorkspaceScopeSetting | null>('lastSettingsScope', null, { persist: 'plugin' })
+const workingExpandedOverrides = atom<Record<string, boolean>>('workingExpandedOverrides', {}, { persist: 'plugin' })
 const notice = atom<{ tone: 'success' | 'warning' | 'danger' | 'neutral'; text: string } | null>(null)
 const replyingId = atom<string | null>(null)
 const replyDraft = atom<string>('')
@@ -53,6 +55,19 @@ function setBusy(id: string, flag: boolean): void {
     else delete next[id]
     return next
   })
+}
+
+function toggleWorkingNode(id: string, currentlyExpanded: boolean): void {
+  update(workingExpandedOverrides, (prev) => ({
+    ...prev,
+    [id]: !currentlyExpanded
+  }))
+}
+
+function compactNodeTitle(title: string, maxLen = 36): string {
+  const clean = (title || '').trim()
+  if (clean.length <= maxLen) return clean
+  return `${clean.slice(0, maxLen).trimEnd()}…`
 }
 
 function agentLabel(agent: string): string {
@@ -361,40 +376,102 @@ function ReviewCardView({
   )
 }
 
-function WorkingCardView({ card }: { card: ReviewCard }) {
+function WorkingTreeNodeView({ node }: { node: WorkingTreeNode }) {
+  const { card } = node
   const isBusy = Boolean(read(busyIds)[card.id])
+  const hasChildren = node.children.length > 0
+  const expandedMap = read(workingExpandedOverrides)
+  const override = expandedMap[card.id]
+  const isExpanded = hasChildren && (override !== undefined ? override : Boolean(node.autoExpand))
+
   const reviewerTag = card.delegatedReviewerName
     ? card.delegatedReviewerName.length <= 8
       ? `交 ${card.delegatedReviewerName} 审`
       : '交上游主控审'
     : null
+  const activeCount = Math.max(card.activeChildCount, node.activeDescendantCount)
+
+  const badgeTone =
+    card.bucket === 'review' ? (card.needsDecision ? 'danger' : 'warning') : 'accent'
   const statusLabel =
-    card.activeChildCount > 0 && card.rawState !== 'working'
-      ? `等 ${card.activeChildCount} 个子任务`
-      : card.waitingForChildren && card.rawState !== 'working'
-        ? '子任务收尾中'
-        : card.activeChildCount > 0
-          ? `进行中 / ${card.activeChildCount} 子任务`
-          : reviewerTag ?? '进行中'
+    card.bucket === 'review'
+      ? card.needsDecision
+        ? `需你拍板 · ${activeCount} 子任务`
+        : `待审查 · ${activeCount} 子任务`
+      : activeCount > 0 && card.rawState !== 'working'
+        ? `等 ${activeCount} 个子任务`
+        : card.waitingForChildren && card.rawState !== 'working'
+          ? '子任务收尾中'
+          : activeCount > 0
+            ? `进行中 / ${activeCount} 子任务`
+            : reviewerTag ?? '进行中'
+  const cardBorder =
+    card.bucket === 'review' ? (card.needsDecision ? 'danger' : 'warning') : true
+
   return (
-    <Box direction="column" gap="xs" padding="sm" border radius="md" background="muted">
-      <Row justify="between" align="center" gap="xs">
-        <Text weight="medium" truncate>
-          {card.title}
-        </Text>
-        <Badge tone="accent">{statusLabel}</Badge>
-      </Row>
-      <Row justify="between" align="center" gap="xs" wrap>
-        <Text size="xs" muted>
-          {card.workspace} / {agentLabel(card.agent)}
-          {card.updatedAt > 0 ? ' / ' : ''}
-          {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
-        </Text>
-        <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
-          去查看
-        </Button>
-      </Row>
-    </Box>
+    <Stack gap="xs">
+      <Box
+        direction="column"
+        gap="xs"
+        padding="sm"
+        border={cardBorder}
+        radius="md"
+        background={node.depth > 0 ? 'card' : 'muted'}
+      >
+        <Row justify="between" align="center" gap="xs">
+          {hasChildren ? (
+            <Button
+              size="xs"
+              variant="ghost"
+              tooltip={`${card.title}（${isExpanded ? '点击收起子任务' : '点击展开子任务'}）`}
+              onPress={() => toggleWorkingNode(card.id, isExpanded)}
+            >
+              {`${isExpanded ? '▾' : '▸'} ${compactNodeTitle(card.title)}`}
+            </Button>
+          ) : (
+            <Text weight="medium" truncate>
+              {node.depth > 0 ? `└ ${card.title}` : card.title}
+            </Text>
+          )}
+          <Badge tone={badgeTone}>{statusLabel}</Badge>
+        </Row>
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Text size="xs" muted>
+            {card.workspace} / {agentLabel(card.agent)}
+            {card.updatedAt > 0 ? ' / ' : ''}
+            {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
+          </Text>
+          <Row gap="xs" align="center">
+            {hasChildren ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                tooltip={isExpanded ? '收起子任务列表' : '展开查看子任务'}
+                onPress={() => toggleWorkingNode(card.id, isExpanded)}
+              >
+                {`${isExpanded ? '▾' : '▸'} ${node.descendantCount} 个子任务`}
+              </Button>
+            ) : null}
+            <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
+              {card.needsDecision ? '去处理' : '去查看'}
+            </Button>
+          </Row>
+        </Row>
+      </Box>
+
+      {hasChildren && isExpanded ? (
+        <Box direction="row" gap="xs" align="stretch">
+          <Box width={node.depth >= 4 ? 6 : 12} shrink={false} align="center">
+            <Separator orientation="vertical" />
+          </Box>
+          <Box direction="column" gap="xs" grow>
+            {node.children.map((child) => (
+              <WorkingTreeNodeView key={child.card.id} node={child} />
+            ))}
+          </Box>
+        </Box>
+      ) : null}
+    </Stack>
   )
 }
 
@@ -460,7 +537,8 @@ export default function Panel() {
     : data.cards
 
   const reviewCards = visibleCards.filter((c) => c.bucket === 'review')
-  const workingCards = visibleCards.filter((c) => c.bucket === 'working')
+  const workingTree = buildWorkingTree(data.cards, effectiveWorkspace)
+  const workingCount = countWorkingTreeCards(workingTree)
   const doneCards = visibleCards.filter((c) => c.bucket === 'done')
 
   return (
@@ -469,7 +547,7 @@ export default function Panel() {
         <Row gap="xs" align="center" wrap>
           <Heading level={2}>审查看板</Heading>
           <Badge tone={reviewCards.length > 0 ? 'warning' : 'success'}>待审 {reviewCards.length}</Badge>
-          {workingCards.length > 0 ? <Badge tone="accent">进行中 {workingCards.length}</Badge> : null}
+          {workingCount > 0 ? <Badge tone="accent">进行中 {workingCount}</Badge> : null}
         </Row>
         <IconButton
           icon="refresh"
@@ -546,18 +624,20 @@ export default function Panel() {
         <Row justify="between" align="center">
           <Heading level={3}>进行中</Heading>
           <Text size="xs" muted>
-            {workingCards.length} 条
+            {workingTree.length > 0 && workingTree.length < workingCount
+              ? `${workingTree.length} 组 · ${workingCount} 条`
+              : `${workingCount} 条`}
           </Text>
         </Row>
 
-        {workingCards.length === 0 ? (
+        {workingTree.length === 0 ? (
           <Text size="xs" muted>
             当前没有正在运行的对话。
           </Text>
         ) : (
           <Stack gap="xs">
-            {workingCards.map((card) => (
-              <WorkingCardView key={card.id} card={card} />
+            {workingTree.map((node) => (
+              <WorkingTreeNodeView key={node.card.id} node={node} />
             ))}
           </Stack>
         )}

@@ -13,7 +13,9 @@ import {
 } from './orcaCli'
 import {
   buildCards,
+  buildWorkingTree,
   compactReply,
+  countWorkingTreeCards,
   emptyStore,
   markCardDone,
   markCardWorking,
@@ -1583,5 +1585,223 @@ describe('review state machine', () => {
     assert.equal(swParsed?.fromStructWorkerHandle, 'structworker_80000001-aaaa-4aaa-8aaa-000000000003')
     const dispParsed = parseInterAgentPrompt('──── From: DISPATCH (dispatch:ctx_sub_latest) (handoff) ──── hi')
     assert.equal(dispParsed?.fromDispatchHandle, 'dispatch:ctx_sub_latest')
+  })
+
+  test('applyWorktreeHierarchy exposes parentSessionId across 3-level chains and promotes worker taskTitle', () => {
+    const botAId = 'b0000001-1111-4111-8111-000000000001'
+    const botBId = 'b0000001-1111-4111-8111-000000000002'
+    const workerId = 'b0000001-1111-4111-8111-000000000003'
+    const homeBotId = 'b0000001-1111-4111-8111-000000000004'
+    const inPlaceWorkerId = 'b0000001-1111-4111-8111-000000000005'
+
+    const paneA = `structured-agent-session-${botAId}:conv-a`
+    const paneB = `structured-agent-session-${botBId}:conv-b`
+    const paneW = `structured-agent-session-${workerId}:conv-w`
+    const paneHome = `structured-agent-session-${homeBotId}:conv-home`
+    const paneInPlace = `structured-agent-session-${inPlaceWorkerId}:conv-ip`
+
+    const enriched = applyWorktreeHierarchy(
+      [
+        session({ id: botAId, paneKey: paneA, workspace: 'AssistantBot', repo: 'Bots', title: 'AssistantBot', rawState: 'done', updatedAt: 1000 }),
+        session({ id: botBId, paneKey: paneB, workspace: 'Coordinator', repo: 'Bots', title: 'Coordinator', rawState: 'done', updatedAt: 2000 }),
+        session({ id: workerId, paneKey: paneW, workspace: 'fix-auth-flow', repo: 'demo-app', title: 'Fix auth token matching', rawState: 'working', updatedAt: 3000 }),
+        session({ id: homeBotId, paneKey: paneHome, workspace: 'Coordinator', repo: 'Bots', title: 'Coordinator', rawState: 'done', updatedAt: 4000 }),
+        session({ id: inPlaceWorkerId, paneKey: paneInPlace, workspace: 'Coordinator', repo: 'Bots', title: 'Coordinator', rawState: 'working', updatedAt: 5000 })
+      ],
+      [
+        {
+          repo: 'Bots',
+          bot: 'AssistantBot',
+          displayName: 'AssistantBot',
+          agents: [{ orcaSessionId: botAId, paneKey: paneA, state: 'done', activity: { title: 'Home' } }]
+        },
+        {
+          repo: 'Bots',
+          bot: 'Coordinator',
+          displayName: 'Coordinator',
+          agents: [
+            {
+              orcaSessionId: botBId,
+              paneKey: paneB,
+              parentPaneKey: null,
+              state: 'done',
+              prompt: `──── From: ORCA_SESSION_ID:${botAId.toUpperCase()} (orca_session_id:${botAId}) (handoff) ──── Please fix auth token matching`,
+              activity: { title: 'AssistantBot: Fix auth token matching' }
+            },
+            {
+              orcaSessionId: homeBotId,
+              paneKey: paneHome,
+              parentPaneKey: null,
+              state: 'done',
+              activity: { title: 'Home' }
+            },
+            {
+              orcaSessionId: inPlaceWorkerId,
+              paneKey: paneInPlace,
+              parentPaneKey: null,
+              state: 'working',
+              taskTitle: '改造审查看板插件：支持父子缩进',
+              displayName: '改造审查看板插件：支持父子缩进',
+              activity: { title: '改造审查看板插件：支持父子缩进', childOf: paneHome }
+            }
+          ]
+        },
+        {
+          repo: 'demo-app',
+          bot: 'Coordinator',
+          displayName: 'fix-auth-flow',
+          agents: [
+            {
+              orcaSessionId: workerId,
+              paneKey: paneW,
+              parentPaneKey: paneB,
+              state: 'working',
+              taskTitle: 'Fix auth token matching'
+            }
+          ]
+        }
+      ],
+      [],
+      5000
+    )
+
+    const a = enriched.find((s) => s.id === botAId)!
+    const b = enriched.find((s) => s.id === botBId)!
+    const w = enriched.find((s) => s.id === workerId)!
+    const home = enriched.find((s) => s.id === homeBotId)!
+    const ip = enriched.find((s) => s.id === inPlaceWorkerId)!
+
+    assert.equal(a.parentSessionId, undefined)
+    assert.equal(b.parentSessionId, botAId)
+    assert.equal(w.parentSessionId, botBId)
+    assert.equal(home.parentSessionId, undefined)
+    assert.equal(ip.parentSessionId, homeBotId)
+    assert.equal(ip.title, '改造审查看板插件：支持父子缩进')
+    assert.equal(a.activeChildCount, 1)
+    assert.equal(b.activeChildCount, 1)
+    assert.equal(home.activeChildCount, 1)
+  })
+
+  test('buildWorkingTree groups coordinator and multi-level nested children without top-level duplication', () => {
+    const sessions: LiveSession[] = [
+      session({ id: 'bot-a', workspace: 'AssistantBot', title: 'AssistantBot', rawState: 'done', updatedAt: 1000 }),
+      session({ id: 'bot-b', workspace: 'Coordinator', title: 'Coordinator', rawState: 'done', parentSessionId: 'bot-a', updatedAt: 2000 }),
+      session({ id: 'worker-c', workspace: 'fix-auth-flow', title: '修复鉴权身份匹配', rawState: 'working', parentSessionId: 'bot-b', updatedAt: 5000 }),
+      session({ id: 'solo-w', workspace: '前端改版', title: '独立运行任务', rawState: 'working', updatedAt: 3000 }),
+      session({ id: 'done-child', workspace: 'fix-auth-flow', title: '已结束旧子任务', rawState: 'done', parentSessionId: 'bot-b', hasLiveParent: true, updatedAt: 1500 })
+    ]
+
+    const rec = reconcileSessions(emptyStore(), sessions, { now: 6000, seedExistingDoneOnFirstRun: true })
+    const { cards, counts } = buildCards(rec.store, sessions, [])
+    assert.equal(counts.working, 4)
+    assert.equal(counts.done, 1)
+
+    const tree = buildWorkingTree(cards)
+    // Only top-level roots appear at depth 0: bot-a (max subtree updatedAt 5000) and solo-w (3000)
+    assert.deepEqual(
+      tree.map((n) => n.card.id),
+      ['bot-a', 'solo-w']
+    )
+    assert.equal(tree[0].depth, 0)
+    assert.equal(tree[0].descendantCount, 2)
+    assert.equal(tree[0].activeDescendantCount, 2)
+    assert.deepEqual(
+      tree[0].children.map((n) => n.card.id),
+      ['bot-b']
+    )
+    assert.equal(tree[0].children[0].depth, 1)
+    assert.equal(tree[0].children[0].descendantCount, 1)
+    assert.deepEqual(
+      tree[0].children[0].children.map((n) => n.card.id),
+      ['worker-c']
+    )
+    assert.equal(tree[0].children[0].children[0].depth, 2)
+    assert.equal(tree[0].children[0].children[0].children.length, 0)
+    assert.equal(countWorkingTreeCards(tree), 4)
+  })
+
+  test('buildWorkingTree wraps working children under a review-state parent without double-counting working badge', () => {
+    const sessions: LiveSession[] = [
+      session({ id: 'coord-waiting', workspace: '主协调代理', title: '主协调代理（需确认）', rawState: 'waiting', updatedAt: 2000 }),
+      session({ id: 'child-run', workspace: '子工作区', title: '后台编译子任务', rawState: 'working', parentSessionId: 'coord-waiting', updatedAt: 3000 })
+    ]
+    const rec = reconcileSessions(emptyStore(), sessions, { now: 3000, seedExistingDoneOnFirstRun: true })
+    const { cards, counts } = buildCards(rec.store, sessions, [])
+    assert.equal(counts.review, 1)
+    assert.equal(counts.working, 1)
+
+    const tree = buildWorkingTree(cards)
+    assert.equal(tree.length, 1)
+    assert.equal(tree[0].card.id, 'coord-waiting')
+    assert.equal(tree[0].card.bucket, 'review')
+    assert.equal(tree[0].children.length, 1)
+    assert.equal(tree[0].children[0].card.id, 'child-run')
+    // Only bucket === 'working' cards count toward working badge -> 1, not 2!
+    assert.equal(countWorkingTreeCards(tree), 1)
+  })
+
+  test('buildWorkingTree safely handles orphan children, self-loops, and multi-node cycles without losing tasks', () => {
+    const sessions: LiveSession[] = [
+      session({ id: 'orphan', workspace: 'W1', title: '孤儿任务', rawState: 'working', parentSessionId: 'closed-parent', updatedAt: 9000 }),
+      session({ id: 'self-loop', workspace: 'W1', title: '自环任务', rawState: 'working', parentSessionId: 'self-loop', updatedAt: 8000 }),
+      session({ id: 'cyc-a', workspace: 'W1', title: '环A', rawState: 'working', parentSessionId: 'cyc-b', updatedAt: 7000 }),
+      session({ id: 'cyc-b', workspace: 'W1', title: '环B', rawState: 'working', parentSessionId: 'cyc-a', updatedAt: 6000 }),
+      session({ id: 'cyc3-1', workspace: 'W1', title: '三环1', rawState: 'working', parentSessionId: 'cyc3-3', updatedAt: 5000 }),
+      session({ id: 'cyc3-2', workspace: 'W1', title: '三环2', rawState: 'working', parentSessionId: 'cyc3-1', updatedAt: 4000 }),
+      session({ id: 'cyc3-3', workspace: 'W1', title: '三环3', rawState: 'working', parentSessionId: 'cyc3-2', updatedAt: 3000 }),
+      session({ id: 'tail-d', workspace: 'W1', title: '挂在环上的子任务', rawState: 'working', parentSessionId: 'cyc3-3', updatedAt: 2000 })
+    ]
+    const rec = reconcileSessions(emptyStore(), sessions, { now: 9500, seedExistingDoneOnFirstRun: true })
+    const { cards } = buildCards(rec.store, sessions, [])
+    const tree = buildWorkingTree(cards)
+
+    // Collect every rendered node id to verify zero duplicates and zero dropped cards.
+    const seen: string[] = []
+    const walk = (nodes: typeof tree): void => {
+      for (const n of nodes) {
+        seen.push(n.card.id)
+        walk(n.children)
+      }
+    }
+    walk(tree)
+    assert.equal(seen.length, sessions.length)
+    assert.equal(new Set(seen).size, sessions.length)
+    assert.ok(tree.some((n) => n.card.id === 'orphan' && n.depth === 0))
+    assert.ok(tree.some((n) => n.card.id === 'self-loop' && n.depth === 0))
+  })
+
+  test('buildWorkingTree preserves parent-child hierarchy under workspace filtering', () => {
+    const sessions: LiveSession[] = [
+      session({ id: 'boss', workspace: '主协调代理', title: '主协调代理', rawState: 'done', updatedAt: 1000 }),
+      session({ id: 'child-1', workspace: 'repo-alpha', title: 'Alpha 修复', rawState: 'working', parentSessionId: 'boss', updatedAt: 4000 }),
+      session({ id: 'child-2', workspace: 'repo-beta', title: 'Beta 优化', rawState: 'working', parentSessionId: 'boss', updatedAt: 3000 }),
+      session({ id: 'other', workspace: 'repo-gamma', title: '无关任务', rawState: 'working', updatedAt: 5000 })
+    ]
+    const rec = reconcileSessions(emptyStore(), sessions, { now: 5000, seedExistingDoneOnFirstRun: true })
+    const { cards } = buildCards(rec.store, sessions, [])
+
+    // Filtering by parent's workspace keeps parent + all working children under it.
+    const byParentWs = buildWorkingTree(cards, '主协调代理')
+    assert.deepEqual(
+      byParentWs.map((n) => n.card.id),
+      ['boss']
+    )
+    assert.deepEqual(
+      byParentWs[0].children.map((n) => n.card.id),
+      ['child-1', 'child-2']
+    )
+
+    // Filtering by child's workspace keeps parent path (autoExpand: true) and only the matching child branch.
+    const byChildWs = buildWorkingTree(cards, 'repo-alpha')
+    assert.deepEqual(
+      byChildWs.map((n) => n.card.id),
+      ['boss']
+    )
+    assert.equal(byChildWs[0].autoExpand, true)
+    assert.deepEqual(
+      byChildWs[0].children.map((n) => n.card.id),
+      ['child-1']
+    )
+    assert.equal(byChildWs[0].descendantCount, 1)
   })
 })

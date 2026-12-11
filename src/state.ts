@@ -150,6 +150,54 @@ export interface ReconcileResult {
   newlyInReview: LiveSession[]
 }
 
+export interface WorkingTreeNode {
+  card: ReviewCard
+  children: WorkingTreeNode[]
+  /** Total number of descendant nodes in this working subtree (direct + nested). */
+  descendantCount: number
+  /** Number of `bucket === 'working'` descendant cards in this subtree. */
+  activeDescendantCount: number
+  /** Nesting depth from top-level root (0 = top-level, 1 = child, 2 = grandchild, ...). */
+  depth: number
+  /** True when kept as an ancestor context wrapper for a workspace-filtered descendant. */
+  autoExpand?: boolean
+}
+
+function computeImpliedActiveChildCounts(sessions: readonly LiveSession[]): Map<string, number> {
+  const byId = new Map<string, LiveSession>()
+  for (const s of sessions) byId.set(s.id, s)
+
+  const descendantsByAncestor = new Map<string, Set<string>>()
+  for (const s of sessions) {
+    const isActiveSource =
+      s.rawState === 'working' ||
+      s.rawState === 'blocked' ||
+      s.rawState === 'waiting' ||
+      (s.activeChildCount ?? 0) > 0
+    if (!isActiveSource) continue
+
+    const visited = new Set<string>([s.id])
+    let cur = s.parentSessionId
+    while (cur && !visited.has(cur)) {
+      visited.add(cur)
+      if (!byId.has(cur)) break
+      let set = descendantsByAncestor.get(cur)
+      if (!set) {
+        set = new Set<string>()
+        descendantsByAncestor.set(cur, set)
+      }
+      set.add(s.id)
+      cur = byId.get(cur)?.parentSessionId
+    }
+  }
+
+  const counts = new Map<string, number>()
+  for (const [ancId, desc] of descendantsByAncestor.entries()) {
+    counts.set(ancId, desc.size)
+  }
+  return counts
+}
+
 function clearPendingFields(): Pick<
   StoredSessionRecord,
   | 'pendingReplyAt'
@@ -363,12 +411,13 @@ export function reconcileSessions(
   const newlyInReview: LiveSession[] = []
   const isFirstRun = !prev.bootstrapped
   const runLegacyDelegationMigration = !prev.delegationMigrationV3 && sessions.length > 0
+  const impliedActiveChildren = computeImpliedActiveChildCounts(sessions)
 
   for (const s of sessions) {
     liveIds.add(s.id)
     const old = prev.records[s.id]
     const replyHash = hashText(s.lastAssistantMessage)
-    const activeChildren = s.activeChildCount ?? 0
+    const activeChildren = Math.max(s.activeChildCount ?? 0, impliedActiveChildren.get(s.id) ?? 0)
     const { promptHash, humanPromptAt, pendingHumanTurn, agentDelegatedPromptHash, manualReopenAt, promptChanged } =
       computeHumanTurnTracking(s, old, options.now, runLegacyDelegationMigration)
     const promptMeta = {
@@ -784,11 +833,12 @@ export function buildCards(
 ): { cards: ReviewCard[]; workspaces: WorkspaceOption[]; counts: { review: number; working: number; done: number } } {
   const cards: ReviewCard[] = []
   const wsMap = new Map<string, WorkspaceOption>()
+  const impliedActiveChildren = computeImpliedActiveChildCounts(sessions)
 
   for (const s of sessions) {
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
     const rec = store.records[s.id]
-    const activeChildCount = s.activeChildCount ?? 0
+    const activeChildCount = Math.max(s.activeChildCount ?? 0, impliedActiveChildren.get(s.id) ?? 0)
     const bucket: ReviewBucket = rec
       ? rec.bucket
       : s.rawState === 'working' || activeChildCount > 0
@@ -798,6 +848,7 @@ export function buildCards(
     const waitingForChildren = bucket === 'working' && (activeChildCount > 0 || Boolean(rec?.waitingForChildren))
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
+    const parentId = s.parentSessionId && s.parentSessionId !== s.id ? s.parentSessionId : undefined
     cards.push({
       id: s.id,
       kind: s.kind,
@@ -807,6 +858,7 @@ export function buildCards(
       needsDecision,
       activeChildCount,
       waitingForChildren,
+      ...(parentId ? { parentId } : {}),
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
       worktreeId: s.worktreeId,
       workspace: s.workspace,
@@ -850,4 +902,199 @@ export function buildCards(
   for (const c of cards) counts[c.bucket] += 1
 
   return { cards, workspaces, counts }
+}
+
+function subtreeMaxUpdatedAt(node: WorkingTreeNode): number {
+  let maxTs = node.card.updatedAt
+  for (const child of node.children) {
+    const childMax = subtreeMaxUpdatedAt(child)
+    if (childMax > maxTs) maxTs = childMax
+  }
+  return maxTs
+}
+
+function compareWorkingNodes(a: WorkingTreeNode, b: WorkingTreeNode): number {
+  const diff = subtreeMaxUpdatedAt(b) - subtreeMaxUpdatedAt(a)
+  if (diff !== 0) return diff
+  if (b.card.updatedAt !== a.card.updatedAt) return b.card.updatedAt - a.card.updatedAt
+  return a.card.id.localeCompare(b.card.id)
+}
+
+function makeWorkingNode(
+  card: ReviewCard,
+  children: WorkingTreeNode[],
+  depth: number,
+  autoExpand?: boolean
+): WorkingTreeNode {
+  let descendantCount = 0
+  let activeDescendantCount = 0
+  for (const child of children) {
+    descendantCount += 1 + child.descendantCount
+    activeDescendantCount += (child.card.bucket === 'working' ? 1 : 0) + child.activeDescendantCount
+  }
+  return {
+    card,
+    children,
+    descendantCount,
+    activeDescendantCount,
+    depth,
+    ...(autoExpand ? { autoExpand: true } : {})
+  }
+}
+
+function pruneWorkingNodeForWorkspace(node: WorkingTreeNode, workspace: string): WorkingTreeNode | null {
+  if (node.card.workspace === workspace) {
+    return node
+  }
+  const keptChildren: WorkingTreeNode[] = []
+  for (const child of node.children) {
+    const pruned = pruneWorkingNodeForWorkspace(child, workspace)
+    if (pruned) keptChildren.push(pruned)
+  }
+  if (keptChildren.length === 0) return null
+  keptChildren.sort(compareWorkingNodes)
+  return makeWorkingNode(node.card, keptChildren, node.depth, true)
+}
+
+/**
+ * Builds a cycle-safe, arbitrarily deep parent-child tree for the「进行中」section:
+ * - Includes every `working` card plus any live ancestor (even if waiting/review/done) that wraps a `working` child
+ * - Never duplicates a child at top level when its parent is present
+ * - Safely falls back orphan children (missing/closed/hidden parent) to top-level roots
+ * - Breaks self-loops and multi-node cycles deterministically without losing any card
+ * - Preserves parent-child context under workspace filtering
+ */
+export function buildWorkingTree(
+  cards: readonly ReviewCard[],
+  workspaceFilter?: string | null
+): WorkingTreeNode[] {
+  const cardById = new Map<string, ReviewCard>()
+  for (const c of cards) cardById.set(c.id, c)
+
+  const includedIds = new Set<string>()
+  for (const c of cards) {
+    if (c.bucket !== 'working') continue
+    includedIds.add(c.id)
+    const visited = new Set<string>([c.id])
+    let cur = c.parentId
+    while (cur && !visited.has(cur)) {
+      visited.add(cur)
+      const anc = cardById.get(cur)
+      if (!anc) break
+      includedIds.add(anc.id)
+      cur = anc.parentId
+    }
+  }
+
+  if (includedIds.size === 0) return []
+
+  // Build effective single-parent edges restricted to included nodes.
+  const effectiveParent = new Map<string, string>()
+  for (const id of includedIds) {
+    const pid = cardById.get(id)?.parentId
+    if (pid && pid !== id && includedIds.has(pid)) {
+      effectiveParent.set(id, pid)
+    }
+  }
+
+  // Deterministic cycle breaking: pick the freshest card (highest updatedAt, tie-break by id) in each cycle as root.
+  const orderedIds = [...includedIds].sort((a, b) => {
+    const ca = cardById.get(a)!
+    const cb = cardById.get(b)!
+    if (cb.updatedAt !== ca.updatedAt) return cb.updatedAt - ca.updatedAt
+    return a.localeCompare(b)
+  })
+
+  for (const startId of orderedIds) {
+    const path: string[] = []
+    const indexById = new Map<string, number>()
+    let cur: string | undefined = startId
+    while (cur && !indexById.has(cur)) {
+      indexById.set(cur, path.length)
+      path.push(cur)
+      cur = effectiveParent.get(cur)
+    }
+    if (cur && indexById.has(cur)) {
+      const cycleNodes = path.slice(indexById.get(cur)!)
+      let breakId = cycleNodes[0]
+      for (const nid of cycleNodes) {
+        const best = cardById.get(breakId)!
+        const cand = cardById.get(nid)!
+        if (cand.updatedAt > best.updatedAt || (cand.updatedAt === best.updatedAt && nid < breakId)) {
+          breakId = nid
+        }
+      }
+      effectiveParent.delete(breakId)
+    }
+  }
+
+  const childrenByParent = new Map<string, string[]>()
+  const rootIds: string[] = []
+  for (const id of orderedIds) {
+    const pid = effectiveParent.get(id)
+    if (pid && includedIds.has(pid)) {
+      const list = childrenByParent.get(pid) ?? []
+      list.push(id)
+      childrenByParent.set(pid, list)
+    } else {
+      rootIds.push(id)
+    }
+  }
+
+  const placed = new Set<string>()
+  const buildNode = (id: string, depth: number, ancestors: Set<string>): WorkingTreeNode | null => {
+    if (placed.has(id) || ancestors.has(id)) return null
+    const card = cardById.get(id)
+    if (!card) return null
+    placed.add(id)
+    const nextAncestors = new Set(ancestors)
+    nextAncestors.add(id)
+    const childNodes: WorkingTreeNode[] = []
+    for (const cid of childrenByParent.get(id) ?? []) {
+      const built = buildNode(cid, depth + 1, nextAncestors)
+      if (built) childNodes.push(built)
+    }
+    childNodes.sort(compareWorkingNodes)
+    return makeWorkingNode(card, childNodes, depth)
+  }
+
+  const roots: WorkingTreeNode[] = []
+  for (const rid of rootIds) {
+    const node = buildNode(rid, 0, new Set())
+    if (node) roots.push(node)
+  }
+  // Defense-in-depth: never drop any included node even under unexpected graph shapes.
+  for (const id of orderedIds) {
+    if (!placed.has(id)) {
+      const node = buildNode(id, 0, new Set())
+      if (node) roots.push(node)
+    }
+  }
+
+  roots.sort(compareWorkingNodes)
+
+  if (!workspaceFilter) return roots
+
+  const filtered: WorkingTreeNode[] = []
+  for (const root of roots) {
+    const pruned = pruneWorkingNodeForWorkspace(root, workspaceFilter)
+    if (pruned) filtered.push(pruned)
+  }
+  filtered.sort(compareWorkingNodes)
+  return filtered
+}
+
+/** Counts distinct `bucket === 'working'` cards inside a working tree (avoids double-counting review parents). */
+export function countWorkingTreeCards(nodes: readonly WorkingTreeNode[]): number {
+  const seen = new Set<string>()
+  const walk = (list: readonly WorkingTreeNode[]): void => {
+    for (const node of list) {
+      if (node.card.bucket === 'working') {
+        seen.add(node.card.id)
+      }
+      walk(node.children)
+    }
+  }
+  walk(nodes)
+  return seen.size
 }

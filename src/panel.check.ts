@@ -153,5 +153,161 @@ export default defineCheck({
           counts: { review: 0, working: 0, done: 1 }
         })
     }
+  },
+  working_hierarchy_collapsed: {
+    requests: {
+      'board.get': () =>
+        makeSnapshot({
+          workspaces: [
+            { name: '主协调代理', repo: 'Bots', reviewCount: 0, workingCount: 1 },
+            { name: '后端接口服务', repo: 'acme-platform', reviewCount: 0, workingCount: 1 },
+            { name: '前端改版', repo: 'web-client', reviewCount: 0, workingCount: 1 }
+          ],
+          cards: [
+            {
+              id: 'boss-1',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'done',
+              bucket: 'working',
+              needsDecision: false,
+              activeChildCount: 2,
+              waitingForChildren: true,
+              worktreeId: 'folder:boss',
+              workspace: '主协调代理',
+              repo: 'Bots',
+              paneKey: 'p-boss',
+              title: '主协调代理',
+              replyPreview: '已派发执行子任务。',
+              updatedAt: now - 60 * 1000,
+              reviewSinceAt: null,
+              completedAt: null
+            },
+            {
+              id: 'sub-1',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'done',
+              bucket: 'working',
+              needsDecision: false,
+              activeChildCount: 1,
+              waitingForChildren: true,
+              parentId: 'boss-1',
+              worktreeId: 'wt-2',
+              workspace: '后端接口服务',
+              repo: 'acme-platform',
+              paneKey: 'p-sub',
+              title: '鉴权与路由重构子主控',
+              replyPreview: '',
+              updatedAt: now - 30 * 1000,
+              reviewSinceAt: null,
+              completedAt: null
+            },
+            {
+              id: 'leaf-1',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'working',
+              bucket: 'working',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              parentId: 'sub-1',
+              worktreeId: 'wt-1',
+              workspace: '前端改版',
+              repo: 'web-client',
+              paneKey: 'p-leaf',
+              title: '补充父子层级展开收起单测',
+              replyPreview: '',
+              updatedAt: now - 10 * 1000,
+              reviewSinceAt: null,
+              completedAt: null
+            }
+          ],
+          counts: { review: 0, working: 3, done: 0 }
+        })
+    }
+  },
+  working_hierarchy_expanded: {
+    persisted: {
+      plugin: {
+        workingExpandedOverrides: {
+          'boss-1': true,
+          'sub-1': true
+        }
+      }
+    },
+    requests: {
+      'board.get': () =>
+        makeSnapshot({
+          workspaces: [
+            { name: '主协调代理', repo: 'Bots', reviewCount: 0, workingCount: 1 },
+            { name: '后端接口服务', repo: 'acme-platform', reviewCount: 0, workingCount: 1 },
+            { name: '前端改版', repo: 'web-client', reviewCount: 0, workingCount: 1 }
+          ],
+          cards: [
+            {
+              id: 'boss-1',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'done',
+              bucket: 'working',
+              needsDecision: false,
+              activeChildCount: 2,
+              waitingForChildren: true,
+              worktreeId: 'folder:boss',
+              workspace: '主协调代理',
+              repo: 'Bots',
+              paneKey: 'p-boss',
+              title: '主协调代理',
+              replyPreview: '已派发执行子任务。',
+              updatedAt: now - 60 * 1000,
+              reviewSinceAt: null,
+              completedAt: null
+            },
+            {
+              id: 'sub-1',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'done',
+              bucket: 'working',
+              needsDecision: false,
+              activeChildCount: 1,
+              waitingForChildren: true,
+              parentId: 'boss-1',
+              worktreeId: 'wt-2',
+              workspace: '后端接口服务',
+              repo: 'acme-platform',
+              paneKey: 'p-sub',
+              title: '鉴权与路由重构子主控',
+              replyPreview: '',
+              updatedAt: now - 30 * 1000,
+              reviewSinceAt: null,
+              completedAt: null
+            },
+            {
+              id: 'leaf-1',
+              kind: 'chat',
+              agent: 'claude',
+              rawState: 'working',
+              bucket: 'working',
+              needsDecision: false,
+              activeChildCount: 0,
+              waitingForChildren: false,
+              parentId: 'sub-1',
+              worktreeId: 'wt-1',
+              workspace: '前端改版',
+              repo: 'web-client',
+              paneKey: 'p-leaf',
+              title: '补充父子层级展开收起单测',
+              replyPreview: '',
+              updatedAt: now - 10 * 1000,
+              reviewSinceAt: null,
+              completedAt: null
+            }
+          ],
+          counts: { review: 0, working: 3, done: 0 }
+        })
+    }
   }
 })
