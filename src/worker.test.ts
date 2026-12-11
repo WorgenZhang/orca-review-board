@@ -212,3 +212,56 @@ test('card.open routes bot sessions directly through native focusBotChat without
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker preserves parentId on child cards and keeps waiting coordinator in working without double-counting', async () => {
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-coordinator',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'done',
+        worktreeId: 'folder:bot-home',
+        workspace: '主协调代理',
+        repo: 'Bots',
+        paneKey: 'p-coord',
+        title: '主协调代理',
+        botName: '主协调代理',
+        lastAssistantMessage: '已派发执行代理处理插件改造。',
+        updatedAt: 5000
+      },
+      {
+        id: 'worker-plugin',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'working',
+        parentSessionId: 'bot-coordinator',
+        hasLiveParent: true,
+        worktreeId: 'folder:bot-home',
+        workspace: '主协调代理',
+        repo: 'Bots',
+        paneKey: 'p-worker',
+        title: '改造对话审查看板插件',
+        lastAssistantMessage: '',
+        updatedAt: 6000
+      }
+    ]
+  }
+  const cli = makeMockCli(sessionsRef)
+  workerModule.__setCliAdapterForTests(cli)
+
+  const worker = await mountWorker(workerModule, { host: mockHost() })
+  const snap = await worker.request('board.get', { refresh: true })
+
+  assert.equal(snap.counts.working, 2)
+  assert.equal(snap.counts.review, 0)
+  const parentCard = snap.cards.find((c) => c.id === 'bot-coordinator')
+  const childCard = snap.cards.find((c) => c.id === 'worker-plugin')
+  assert.equal(parentCard?.bucket, 'working')
+  assert.equal(parentCard?.activeChildCount, 1)
+  assert.equal(parentCard?.waitingForChildren, true)
+  assert.equal(childCard?.bucket, 'working')
+  assert.equal(childCard?.parentId, 'bot-coordinator')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
