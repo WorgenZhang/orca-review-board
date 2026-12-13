@@ -265,3 +265,103 @@ test('worker preserves parentId on child cards and keeps waiting coordinator in 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
 })
+
+test('worker desktop notifications use Bot - Summary for bare Bot cards, fallback without dash, and keep card.open using bare title', async () => {
+  const listCalls: unknown[] = []
+  const sessionsRef: { list: LiveSession[] } = {
+    list: [
+      {
+        id: 'bot-a',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'working',
+        worktreeId: 'folder:bot-a',
+        workspace: 'CoordBot',
+        repo: 'Bots',
+        paneKey: 'p-a',
+        title: 'CoordBot',
+        botName: 'CoordBot',
+        taskSummary: '整理发布说明',
+        taskSummaryFull: '整理季度发布说明完整版',
+        lastAssistantMessage: '',
+        updatedAt: 1000
+      },
+      {
+        id: 'bot-b',
+        kind: 'chat',
+        agent: 'claude',
+        rawState: 'working',
+        worktreeId: 'folder:bot-b',
+        workspace: 'OpsBot',
+        repo: 'Bots',
+        paneKey: 'p-b',
+        title: 'OpsBot',
+        botName: 'OpsBot',
+        lastAssistantMessage: '',
+        updatedAt: 1000
+      }
+    ]
+  }
+
+  const baseCli = makeMockCli(sessionsRef)
+  const cli: OrcaCliAdapter & typeof baseCli = {
+    ...baseCli,
+    async listSessions(options?: unknown) {
+      listCalls.push(options)
+      return baseCli.listSessions()
+    }
+  }
+  workerModule.__setCliAdapterForTests(cli)
+
+  const host = mockHost({
+    settings: { notifyOnReviewReady: true },
+    results: {
+      'notifications.show': {}
+    }
+  })
+
+  const worker = await mountWorker(workerModule, { host })
+  await worker.request('board.get', { refresh: true })
+  assert.equal((listCalls[0] as { bypassItemCache?: boolean } | undefined)?.bypassItemCache, true)
+
+  // Single Bot with summary finishes -> notification title uses `CoordBot - 整理发布说明`
+  sessionsRef.list = [
+    { ...sessionsRef.list[0], rawState: 'done', lastAssistantMessage: '发布说明已整理完毕。', updatedAt: 2000 },
+    sessionsRef.list[1]
+  ]
+  const snapSingle = await worker.request('board.get', { refresh: true })
+  const notifCalls1 = worker.host.callsOf('notifications.show')
+  assert.equal(notifCalls1.length, 1)
+  assert.equal((notifCalls1[0] as { title?: string }).title, '待你审查：CoordBot - 整理发布说明')
+
+  // Card keeps bare title for safe native focus/open
+  const botACard = snapSingle.cards.find((c) => c.id === 'bot-a')!
+  assert.equal(botACard.title, 'CoordBot')
+  assert.equal(botACard.taskSummary, '整理发布说明')
+  await worker.request('card.open', { id: 'bot-a' })
+  assert.deepEqual(cli.focusedBots, [{ botName: 'CoordBot', sessionId: 'bot-a' }])
+
+  // Two cards finish together (one with summary, one bare fallback) -> multi notification body formats each cleanly
+  await worker.request('card.complete', { id: 'bot-a' })
+  sessionsRef.list = [
+    {
+      ...sessionsRef.list[0],
+      rawState: 'done',
+      lastAssistantMessage: '第三轮更新完成。',
+      updatedAt: 5000
+    },
+    {
+      ...sessionsRef.list[1],
+      rawState: 'done',
+      lastAssistantMessage: '巡检无异常。',
+      updatedAt: 5000
+    }
+  ]
+  await worker.request('board.get', { refresh: true })
+  const notifCalls2 = worker.host.callsOf('notifications.show')
+  assert.equal(notifCalls2.length, 2)
+  assert.equal((notifCalls2[1] as { body?: string }).body, 'CoordBot - 整理发布说明、OpsBot')
+
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})

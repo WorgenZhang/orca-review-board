@@ -28,9 +28,16 @@ import {
 } from 'orca'
 import type { BoardSnapshot, ReviewCard, WorkspaceScopeSetting } from './protocol'
 import { buildWorkingTree, countWorkingTreeCards, type WorkingTreeNode } from './state'
+import {
+  DEFAULT_SUMMARY_MAX_UNITS,
+  displayWidth,
+  formatDisplayTitle,
+  truncateByDisplayWidth
+} from './summary'
 
 const ALL_WORKSPACES = '__all__'
 const FOCUSED_WORKSPACE = '__focused__'
+const TOP_LEVEL_WORKING_EMOJI = '💠'
 
 const board = atom<BoardSnapshot | null>(null)
 const loading = atom<boolean>(true)
@@ -64,10 +71,24 @@ function toggleWorkingNode(id: string, currentlyExpanded: boolean): void {
   }))
 }
 
-function compactNodeTitle(title: string, maxLen = 36): string {
-  const clean = (title || '').trim()
-  if (clean.length <= maxLen) return clean
-  return `${clean.slice(0, maxLen).trimEnd()}…`
+function formatWorkingParentTitle(card: ReviewCard, statusLabel: string): string {
+  // Keep working parent title compact so noun-phrase summaries render cleanly on 300px/360px sidebars without ellipsis.
+  const totalTitleBudget = Math.max(24, 44 - displayWidth(statusLabel))
+  if (card.taskSummary) {
+    const summaryBudget = Math.max(
+      18,
+      Math.min(DEFAULT_SUMMARY_MAX_UNITS, totalTitleBudget - displayWidth(card.title) - 3)
+    )
+    return formatDisplayTitle(card, { maxSummaryUnits: summaryBudget })
+  }
+  return truncateByDisplayWidth(formatDisplayTitle(card), totalTitleBudget)
+}
+
+function fullTitleTooltip(card: ReviewCard): string | undefined {
+  if (card.taskSummaryFull) return formatDisplayTitle(card, { full: true })
+  const raw = (card.title || '').trim()
+  if (raw && formatDisplayTitle(card) !== raw) return raw
+  return undefined
 }
 
 function agentLabel(agent: string): string {
@@ -268,12 +289,16 @@ function ReviewCardView({
       background="card"
     >
       <Row justify="between" align="center" gap="xs">
-        <Text weight="semibold" truncate>
-          {card.title}
-        </Text>
-        <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
-          {card.needsDecision ? '需你拍板' : '待审查'}
-        </Badge>
+        <Box grow minWidth={0}>
+          <Text weight="semibold" truncate>
+            {formatDisplayTitle(card)}
+          </Text>
+        </Box>
+        <Box shrink={false}>
+          <Badge tone={card.needsDecision ? 'danger' : 'warning'}>
+            {card.needsDecision ? '需你拍板' : '待审查'}
+          </Badge>
+        </Box>
       </Row>
 
       <Row justify="between" align="center" gap="xs" wrap>
@@ -317,6 +342,7 @@ function ReviewCardView({
           tone={card.needsDecision ? 'danger' : undefined}
           variant={card.needsDecision ? 'solid' : 'outline'}
           icon="open-external"
+          tooltip={fullTitleTooltip(card)}
           disabled={isBusy}
           onPress={() => handleOpen(card.id)}
         >
@@ -391,56 +417,91 @@ function WorkingTreeNodeView({ node }: { node: WorkingTreeNode }) {
     : null
   const activeCount = Math.max(card.activeChildCount, node.activeDescendantCount)
 
+  const isTopLevel = node.depth === 0
   const badgeTone =
-    card.bucket === 'review' ? (card.needsDecision ? 'danger' : 'warning') : 'accent'
+    card.bucket === 'review'
+      ? card.needsDecision
+        ? 'danger'
+        : 'warning'
+      : isTopLevel
+        ? 'accent'
+        : 'neutral'
   const statusLabel =
     card.bucket === 'review'
       ? card.needsDecision
         ? `需你拍板 · ${activeCount} 子任务`
         : `待审查 · ${activeCount} 子任务`
       : activeCount > 0 && card.rawState !== 'working'
-        ? `等 ${activeCount} 个子任务`
+        ? `等 ${activeCount} 子任务`
         : card.waitingForChildren && card.rawState !== 'working'
           ? '子任务收尾中'
           : activeCount > 0
             ? `进行中 / ${activeCount} 子任务`
             : reviewerTag ?? '进行中'
   const cardBorder =
-    card.bucket === 'review' ? (card.needsDecision ? 'danger' : 'warning') : true
+    card.bucket === 'review'
+      ? card.needsDecision
+        ? 'danger'
+        : 'warning'
+      : isTopLevel
+        ? 'accent'
+        : true
+  const cardBackground = card.bucket === 'review' ? 'card' : isTopLevel ? 'accent' : 'card'
+  const baseTitle = hasChildren ? formatWorkingParentTitle(card, statusLabel) : formatDisplayTitle(card)
+  const displayTitle = isTopLevel
+    ? `${TOP_LEVEL_WORKING_EMOJI} ${baseTitle}`
+    : hasChildren
+      ? baseTitle
+      : `└ ${baseTitle}`
 
   return (
     <Stack gap="xs">
       <Box
         direction="column"
         gap="xs"
-        padding="sm"
+        padding={isTopLevel ? 'sm' : 'xs'}
         border={cardBorder}
         radius="md"
-        background={node.depth > 0 ? 'card' : 'muted'}
+        background={cardBackground}
       >
         <Row justify="between" align="center" gap="xs">
           {hasChildren ? (
-            <Button
-              size="xs"
-              variant="ghost"
-              tooltip={`${card.title}（${isExpanded ? '点击收起子任务' : '点击展开子任务'}）`}
-              onPress={() => toggleWorkingNode(card.id, isExpanded)}
-            >
-              {`${isExpanded ? '▾' : '▸'} ${compactNodeTitle(card.title)}`}
-            </Button>
+            <Box direction="row" gap="none" align="center" grow minWidth={0}>
+              <Box shrink={false}>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  tooltip={`${formatDisplayTitle(card, { full: true })}（${isExpanded ? '点击收起子任务' : '点击展开子任务'}）`}
+                  onPress={() => toggleWorkingNode(card.id, isExpanded)}
+                >
+                  {isExpanded ? '▾' : '▸'}
+                </Button>
+              </Box>
+              <Box grow minWidth={0}>
+                <Text size={isTopLevel ? undefined : 'xs'} weight={isTopLevel ? 'semibold' : 'regular'} truncate>
+                  {displayTitle}
+                </Text>
+              </Box>
+            </Box>
           ) : (
-            <Text weight="medium" truncate>
-              {node.depth > 0 ? `└ ${card.title}` : card.title}
-            </Text>
+            <Box grow minWidth={0}>
+              <Text size={isTopLevel ? undefined : 'xs'} weight={isTopLevel ? 'semibold' : 'regular'} truncate>
+                {displayTitle}
+              </Text>
+            </Box>
           )}
-          <Badge tone={badgeTone}>{statusLabel}</Badge>
         </Row>
         <Row justify="between" align="center" gap="xs" wrap>
-          <Text size="xs" muted>
-            {card.workspace} / {agentLabel(card.agent)}
-            {card.updatedAt > 0 ? ' / ' : ''}
-            {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
-          </Text>
+          <Row gap="xs" align="center" wrap>
+            <Box shrink={false}>
+              <Badge tone={badgeTone}>{statusLabel}</Badge>
+            </Box>
+            <Text size="xs" muted>
+              {card.workspace} / {agentLabel(card.agent)}
+              {card.updatedAt > 0 ? ' / ' : ''}
+              {card.updatedAt > 0 ? <RelativeTime at={card.updatedAt} muted /> : null}
+            </Text>
+          </Row>
           <Row gap="xs" align="center">
             {hasChildren ? (
               <Button
@@ -452,7 +513,14 @@ function WorkingTreeNodeView({ node }: { node: WorkingTreeNode }) {
                 {`${isExpanded ? '▾' : '▸'} ${node.descendantCount} 个子任务`}
               </Button>
             ) : null}
-            <Button size="xs" variant="ghost" icon="open-external" disabled={isBusy} onPress={() => handleOpen(card.id)}>
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="open-external"
+              tooltip={fullTitleTooltip(card)}
+              disabled={isBusy}
+              onPress={() => handleOpen(card.id)}
+            >
               {card.needsDecision ? '去处理' : '去查看'}
             </Button>
           </Row>
@@ -657,17 +725,27 @@ export default function Panel() {
                   const isBusy = Boolean(read(busyIds)[card.id])
                   return (
                     <Row key={card.id} justify="between" align="center" gap="xs">
-                      <Stack gap="none">
-                        <Text size="xs" truncate>
-                          {card.title}
-                        </Text>
-                        <Text size="xs" muted>
-                          {card.workspace} / {agentLabel(card.agent)}
-                        </Text>
-                      </Stack>
-                      <Button size="xs" variant="ghost" disabled={isBusy} onPress={() => handleReopen(card.id)}>
-                        移回待审
-                      </Button>
+                      <Box grow minWidth={0}>
+                        <Stack gap="none">
+                          <Text size="xs" truncate>
+                            {formatDisplayTitle(card)}
+                          </Text>
+                          <Text size="xs" muted>
+                            {card.workspace} / {agentLabel(card.agent)}
+                          </Text>
+                        </Stack>
+                      </Box>
+                      <Box shrink={false}>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          tooltip={fullTitleTooltip(card)}
+                          disabled={isBusy}
+                          onPress={() => handleReopen(card.id)}
+                        >
+                          移回待审
+                        </Button>
+                      </Box>
                     </Row>
                   )
                 })}

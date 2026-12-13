@@ -3,6 +3,7 @@
 // -> review (待我审查, persistent intermediate state only after ALL background work finishes)
 // -> done (已完成, explicit manual sign-off).
 import type { LiveSession, RawAgentState, ReviewBucket, ReviewCard, WorkspaceOption } from './protocol'
+import { isBareBotTitle, resolveBotTaskSummary, type SummaryChildInput } from './summary'
 
 export interface StoredSessionRecord {
   id: string
@@ -835,6 +836,27 @@ export function buildCards(
   const wsMap = new Map<string, WorkspaceOption>()
   const impliedActiveChildren = computeImpliedActiveChildCounts(sessions)
 
+  const activeChildrenByParent = new Map<string, SummaryChildInput[]>()
+  for (const s of sessions) {
+    if (!s.parentSessionId || s.parentSessionId === s.id) continue
+    const isActive =
+      s.rawState === 'working' ||
+      s.rawState === 'blocked' ||
+      s.rawState === 'waiting' ||
+      (s.activeChildCount ?? 0) > 0 ||
+      (impliedActiveChildren.get(s.id) ?? 0) > 0
+    if (!isActive) continue
+    const list = activeChildrenByParent.get(s.parentSessionId) ?? []
+    list.push({
+      id: s.id,
+      title: s.title,
+      activityTitle: s.activityTitle,
+      stateStartedAt: s.stateStartedAt,
+      updatedAt: s.updatedAt
+    })
+    activeChildrenByParent.set(s.parentSessionId, list)
+  }
+
   for (const s of sessions) {
     if (isWorkspaceHidden(s.workspace, hiddenWorkspaces)) continue
     const rec = store.records[s.id]
@@ -849,6 +871,29 @@ export function buildCards(
     const delegatedReviewerName =
       bucket === 'working' && !rec?.pendingHumanTurn ? s.delegatedReviewerName : undefined
     const parentId = s.parentSessionId && s.parentSessionId !== s.id ? s.parentSessionId : undefined
+    const rawTitle = s.title || s.workspace || '未命名对话'
+
+    let taskSummary = s.taskSummary?.trim() || undefined
+    let taskSummaryFull = s.taskSummaryFull?.trim() || undefined
+    if (!taskSummary && s.botName && isBareBotTitle(rawTitle, s.botName)) {
+      const fallback = resolveBotTaskSummary({
+        botName: s.botName,
+        sessionId: s.id,
+        phase: bucket,
+        lastAssistantMessage: s.lastAssistantMessage,
+        activeChildren: activeChildrenByParent.get(s.id),
+        activityTitle: s.activityTitle,
+        prompt: s.prompt,
+        promptMailType: s.promptMailType
+      })
+      if (fallback) {
+        taskSummary = fallback.summary
+        taskSummaryFull = fallback.summaryFull
+      }
+    } else if (taskSummary && !taskSummaryFull) {
+      taskSummaryFull = taskSummary
+    }
+
     cards.push({
       id: s.id,
       kind: s.kind,
@@ -860,11 +905,14 @@ export function buildCards(
       waitingForChildren,
       ...(parentId ? { parentId } : {}),
       ...(delegatedReviewerName ? { delegatedReviewerName } : {}),
+      ...(s.botName ? { botName: s.botName } : {}),
+      ...(taskSummary ? { taskSummary } : {}),
+      ...(taskSummaryFull ? { taskSummaryFull } : {}),
       worktreeId: s.worktreeId,
       workspace: s.workspace,
       repo: s.repo,
       paneKey: s.paneKey,
-      title: s.title || s.workspace || '未命名对话',
+      title: rawTitle,
       replyPreview: compactReply(s.lastAssistantMessage),
       updatedAt: s.updatedAt,
       reviewSinceAt: rec?.reviewSinceAt ?? null,

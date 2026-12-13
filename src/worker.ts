@@ -23,6 +23,7 @@ import {
   reopenCardToReview,
   type PersistedReviewStore
 } from './state'
+import { formatDisplayTitle } from './summary'
 
 const STORE_KEY = 'review-store-v1'
 const POLL_INTERVAL_MS = 15_000
@@ -162,12 +163,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   }
 
-  async function refreshInternal(push = true): Promise<BoardSnapshot> {
+  async function refreshInternal(push = true, opts?: { bypassItemCache?: boolean }): Promise<BoardSnapshot> {
     const fullSettings = await readSettings()
     focusedWorkspace = await readFocusedWorkspace()
+    const prevStore = await loadStore()
+    const activeSessionIds = new Set<string>()
+    for (const [sid, rec] of Object.entries(prevStore.records)) {
+      if (rec.bucket === 'working' || rec.bucket === 'review') {
+        activeSessionIds.add(sid)
+      }
+    }
     let fetchFailed = false
     try {
-      liveSessions = await cli.listSessions()
+      liveSessions = await cli.listSessions({
+        bypassItemCache: Boolean(opts?.bypassItemCache),
+        activeSessionIds
+      })
       lastError = null
     } catch (err) {
       fetchFailed = true
@@ -175,7 +186,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       orca.log(`listSessions failed: ${lastError}`)
     }
 
-    const prevStore = await loadStore()
     if (fetchFailed) {
       // Do not reconcile, mutate storage, or bump refreshedAt when CLI listing fails.
       const snapshot = await buildSnapshot(prevStore)
@@ -191,13 +201,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     refreshedAt = now
     await orca.storage.set(STORE_KEY, nextStore as unknown as Record<string, never>)
 
+    const snapshot = await buildSnapshot(nextStore)
+    const cardById = new Map(snapshot.cards.map((c) => [c.id, c]))
+    const notificationTitleFor = (s: LiveSession): string => {
+      const card = cardById.get(s.id)
+      return formatDisplayTitle(card ?? s)
+    }
+
     if (fullSettings.notifyOnReviewReady && newlyInReview.length > 0) {
       const visibleNew = newlyInReview.filter((s) => !isWorkspaceHidden(s.workspace, fullSettings.hiddenWorkspaces))
       if (visibleNew.length === 1) {
         const one = visibleNew[0]
         void orca.host
           .call('notifications.show', {
-            title: `待你审查：${one.title}`,
+            title: `待你审查：${notificationTitleFor(one)}`,
             body: `工作区「${one.workspace}」已回复，等待你确认。`
           })
           .catch(() => undefined)
@@ -207,14 +224,13 @@ export default function activate(orca: OrcaWorkerApi): void {
             title: `有 ${visibleNew.length} 条新回复待你审查`,
             body: visibleNew
               .slice(0, 3)
-              .map((s) => s.title)
+              .map((s) => notificationTitleFor(s))
               .join('、')
           })
           .catch(() => undefined)
       }
     }
 
-    const snapshot = await buildSnapshot(nextStore)
     await updateStatusBar(snapshot.counts)
     if (push) orca.panels.post('board.changed', snapshot)
     return snapshot
@@ -248,7 +264,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('board.get', (input) =>
     serial(async () => {
       if (input?.refresh || refreshedAt === 0) {
-        return refreshInternal(false)
+        return refreshInternal(false, { bypassItemCache: Boolean(input?.refresh) })
       }
       focusedWorkspace = await readFocusedWorkspace()
       const store = await loadStore()
@@ -367,7 +383,9 @@ export default function activate(orca: OrcaWorkerApi): void {
               promptMailType: undefined,
               isAgentLaunchedDelegation: undefined,
               delegatedLaunchTargetSessionId: undefined,
-              delegatedReviewerName: undefined
+              delegatedReviewerName: undefined,
+              taskSummary: undefined,
+              taskSummaryFull: undefined
             }
           : s
       )
@@ -382,7 +400,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.commands.register('refresh', async () => {
-    const snap = await serial(() => refreshInternal(true))
+    const snap = await serial(() => refreshInternal(true, { bypassItemCache: true }))
     return `待审查 ${snap.counts.review}，进行中 ${snap.counts.working}`
   })
 

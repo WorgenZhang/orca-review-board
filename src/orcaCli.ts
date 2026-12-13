@@ -5,13 +5,34 @@ import { existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import type { LiveSession, RawAgentState } from './protocol'
+import {
+  BotItemCache,
+  buildBotSessionFingerprint,
+  extractItemLinkSummary,
+  isBareBotTitle,
+  isSessionActiveForItemFetch,
+  resolveBotTaskSummary,
+  selectBotsToFetch,
+  type RawBotItem,
+  type RawBotItemLink,
+  type SummaryChildInput
+} from './summary'
+
+export type { RawBotItem, RawBotItemLink }
 
 export interface FocusNativeChatOptions {
   initialDelayMs?: number
 }
 
+export interface ListSessionsOptions {
+  /** Force-invalidate cached `bot item list` entries (e.g. manual refresh). */
+  bypassItemCache?: boolean
+  /** Session IDs currently tracked as `working` or `review` in persisted state. */
+  activeSessionIds?: ReadonlySet<string>
+}
+
 export interface OrcaCliAdapter {
-  listSessions(): Promise<LiveSession[]>
+  listSessions(options?: ListSessionsOptions): Promise<LiveSession[]>
   focusSession(session: LiveSession): Promise<{ ok: boolean; message?: string }>
   focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }>
   focusNativeChatTab(
@@ -302,6 +323,7 @@ type RawPsWorktree = {
 export type RawInboxMessage = {
   id?: string
   type?: string
+  subject?: string | null
   from_handle?: string | null
   to_handle?: string | null
   thread_id?: string | null
@@ -484,7 +506,8 @@ export function applyWorktreeHierarchy(
   nowMs = Date.now(),
   workers: readonly RawWorkerRow[] = [],
   runs: readonly RawRunRow[] = [],
-  launchDelegationsBySessionId: ReadonlyMap<string, ParsedDelegatedLaunchPrompt> = new Map()
+  launchDelegationsBySessionId: ReadonlyMap<string, ParsedDelegatedLaunchPrompt> = new Map(),
+  botItemsByBot: ReadonlyMap<string, readonly RawBotItem[]> = new Map()
 ): LiveSession[] {
   const psByPane = new Map<string, RawPsAgent>()
   const psBySessionId = new Map<string, RawPsAgent>()
@@ -599,6 +622,17 @@ export function applyWorktreeHierarchy(
   const handleToSession = new Map<string, LiveSession>()
   const supervisedWorkerIds = new Set<string>()
   const workerRunIdsBySession = new Map<string, Set<string>>()
+  const workerDispatchIdsBySession = new Map<string, Set<string>>()
+  const runObjectiveById = new Map<string, string>()
+
+  for (const r of runs) {
+    const rid = (r.id || '').trim().toLowerCase().replace(/^run:/, '')
+    const obj = (r.objective || '').trim()
+    if (rid && obj) {
+      runObjectiveById.set(rid, obj)
+      runObjectiveById.set(`run:${rid}`, obj)
+    }
+  }
 
   const registerHandle = (handle: string | null | undefined, target: LiveSession | undefined): boolean => {
     if (!handle || !target) return false
@@ -614,7 +648,7 @@ export function applyWorktreeHierarchy(
     const sid = bareSessionId(target.id)
     supervisedWorkerIds.add(sid)
     if (w.runId) {
-      const runKey = w.runId.trim().toLowerCase()
+      const runKey = w.runId.trim().toLowerCase().replace(/^run:/, '')
       if (runKey) {
         let set = workerRunIdsBySession.get(sid)
         if (!set) {
@@ -636,7 +670,18 @@ export function applyWorktreeHierarchy(
     ]
     for (const did of dispatchIds) {
       const dh = normalizeDispatchHandle(did)
-      if (dh && registerHandle(dh, target)) added = true
+      if (dh) {
+        if (registerHandle(dh, target)) added = true
+        const bareDispatch = dh.replace(/^dispatch:/, '')
+        if (bareDispatch) {
+          let dset = workerDispatchIdsBySession.get(sid)
+          if (!dset) {
+            dset = new Set<string>()
+            workerDispatchIdsBySession.set(sid, dset)
+          }
+          dset.add(bareDispatch)
+        }
+      }
     }
     return added
   }
@@ -780,6 +825,7 @@ export function applyWorktreeHierarchy(
   const delegatedTargetsByCoord = new Map<string, Set<string>>()
   const lastOutReplyById = new Map<string, { ts: number; to: LiveSession }>()
   const lastInDelegById = new Map<string, { ts: number; from: LiveSession }>()
+  const lastInDelegSubjectById = new Map<string, { ts: number; subject: string }>()
   const repliedThreadIds = new Set<string>()
   for (const m of sortedInbox) {
     if (m.thread_id && AGENT_REPLY_TYPES.has((m.type || '').toLowerCase())) {
@@ -823,6 +869,13 @@ export function applyWorktreeHierarchy(
       const prev = lastInDelegById.get(tid)
       if (!prev || ts >= prev.ts) {
         lastInDelegById.set(tid, { ts, from: fromSess })
+      }
+      const cleanSubj = (m.subject || '').trim()
+      if (cleanSubj) {
+        const prevSubj = lastInDelegSubjectById.get(tid)
+        if (!prevSubj || ts >= prevSubj.ts) {
+          lastInDelegSubjectById.set(tid, { ts, subject: cleanSubj })
+        }
       }
       // Unread recent delegation (target has not even woken up yet) counts as pending active child on sender.
       const isUnread = m.read === 0 || m.read === false
@@ -1018,7 +1071,9 @@ export function applyWorktreeHierarchy(
     }
   }
 
-  return sessions.map((s) => {
+  const psTaskTitleById = new Map<string, string>()
+
+  const enriched = sessions.map((s) => {
     const sid = bareSessionId(s.id)
     const ps = (s.paneKey ? psByPane.get(s.paneKey) : undefined) ?? psBySessionId.get(sid)
     const paneKey = s.paneKey || ps?.paneKey || ''
@@ -1035,6 +1090,7 @@ export function applyWorktreeHierarchy(
     const botName = resolvedBotById.get(sid)
     const activityTitle = (ps?.activity?.title || '').trim() || undefined
     const psTaskTitle = ((ps?.taskTitle || ps?.displayName) || '').trim()
+    if (psTaskTitle) psTaskTitleById.set(sid, psTaskTitle)
     const baseTitle = (s.title || '').trim()
     const resolvedTitle =
       psTaskTitle && (!baseTitle || baseTitle === '未命名对话' || baseTitle === s.workspace || (botName && baseTitle === botName))
@@ -1101,6 +1157,104 @@ export function applyWorktreeHierarchy(
       ...(delegatedReviewerName ? { delegatedReviewerName } : {})
     }
   })
+
+  // Attach pure-local 5-level taskSummary / taskSummaryFull on bare Bot sessions (never mutating `title`).
+  const enrichedBySid = new Map<string, LiveSession>()
+  const childrenByParentSid = new Map<string, LiveSession[]>()
+  for (const s of enriched) {
+    const sid = bareSessionId(s.id)
+    enrichedBySid.set(sid, s)
+    if (s.parentSessionId) {
+      const pid = bareSessionId(s.parentSessionId)
+      if (pid && pid !== sid) {
+        const list = childrenByParentSid.get(pid) ?? []
+        list.push(s)
+        childrenByParentSid.set(pid, list)
+      }
+    }
+  }
+
+  const collectDescendantDispatchIds = (rootSid: string): Set<string> => {
+    const out = new Set<string>()
+    const visited = new Set<string>([rootSid])
+    const queue: string[] = [rootSid]
+    while (queue.length > 0) {
+      const cur = queue.shift()!
+      for (const child of childrenByParentSid.get(cur) ?? []) {
+        const csid = bareSessionId(child.id)
+        if (visited.has(csid)) continue
+        visited.add(csid)
+        for (const did of workerDispatchIdsBySession.get(csid) ?? []) out.add(did)
+        queue.push(csid)
+      }
+      for (const workerSid of runWorkersByCoord.get(cur) ?? []) {
+        if (visited.has(workerSid)) continue
+        visited.add(workerSid)
+        for (const did of workerDispatchIdsBySession.get(workerSid) ?? []) out.add(did)
+        queue.push(workerSid)
+      }
+    }
+    return out
+  }
+
+  const toSummaryChild = (child: LiveSession): SummaryChildInput => {
+    const csid = bareSessionId(child.id)
+    const runIds = workerRunIdsBySession.get(csid)
+    return {
+      id: child.id,
+      title: child.title,
+      psTaskTitle: psTaskTitleById.get(csid),
+      activityTitle: child.activityTitle,
+      stateStartedAt: child.stateStartedAt,
+      updatedAt: child.updatedAt,
+      ...(runIds && runIds.size > 0 ? { runIds: [...runIds] } : {})
+    }
+  }
+
+  const isChildWorking = (c: LiveSession): boolean =>
+    c.rawState === 'working' || c.rawState === 'blocked' || c.rawState === 'waiting' || (c.activeChildCount ?? 0) > 0
+
+  const collectActiveChildren = (rootSid: string): SummaryChildInput[] => {
+    const direct = (childrenByParentSid.get(rootSid) ?? []).filter(isChildWorking)
+    if (direct.length > 0) return direct.map(toSummaryChild)
+    const descSids = activeDescendantsById.get(rootSid)
+    if (!descSids || descSids.size === 0) return []
+    const out: SummaryChildInput[] = []
+    for (const dsid of descSids) {
+      const ds = enrichedBySid.get(dsid)
+      if (ds) out.push(toSummaryChild(ds))
+    }
+    return out
+  }
+
+  return enriched.map((s) => {
+    if (!s.botName || !isBareBotTitle(s.title, s.botName)) return s
+    const sid = bareSessionId(s.id)
+    const botKey = s.botName.trim().toLowerCase()
+    const botSessions = sessionsByBotName.get(botKey) ?? []
+    const isSoleOrHomeBotSession = botSessions.length <= 1 || resolveBotHome(s.botName)?.id === s.id
+    const resolved = resolveBotTaskSummary({
+      botName: s.botName,
+      sessionId: s.id,
+      phase: s.rawState === 'working' || (s.activeChildCount ?? 0) > 0 ? 'working' : 'review',
+      botItems: botItemsByBot.get(botKey),
+      childDispatchIds: collectDescendantDispatchIds(sid),
+      isSoleOrHomeBotSession,
+      lastAssistantMessage: s.lastAssistantMessage,
+      activeChildren: collectActiveChildren(sid),
+      runObjectives: runObjectiveById,
+      activityTitle: s.activityTitle,
+      prompt: s.prompt,
+      promptMailType: s.promptMailType,
+      inboxSubject: lastInDelegSubjectById.get(sid)?.subject
+    })
+    if (!resolved) return s
+    return {
+      ...s,
+      taskSummary: resolved.summary,
+      taskSummaryFull: resolved.summaryFull
+    }
+  })
 }
 
 const LAUNCH_PROBE_RECENT_WINDOW_MS = 15 * 60 * 1000
@@ -1108,6 +1262,19 @@ const MAX_LAUNCH_PROBES_PER_POLL = 4
 
 export function createOrcaCliAdapter(): OrcaCliAdapter {
   const launchPromptCache = new Map<string, { promptKey: string; parsed: ParsedDelegatedLaunchPrompt | null }>()
+  const botItemCache = new BotItemCache()
+  let prefetchBotNames: string[] = []
+
+  async function fetchBotItemsSafe(botName: string): Promise<{ ok: boolean; items: RawBotItem[] }> {
+    try {
+      const res = await runOrcaJson(['bot', 'item', 'list', '--bot', botName, '--limit', '20', '--json'], 8000)
+      if (!res.ok) return { ok: false, items: [] }
+      const items = ((res.result as { items?: RawBotItem[] } | null)?.items ?? []) as RawBotItem[]
+      return { ok: true, items }
+    } catch {
+      return { ok: false, items: [] }
+    }
+  }
 
   async function tryClickNativeChat(
     title: string,
@@ -1209,13 +1376,23 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
   }
 
   return {
-    async listSessions(): Promise<LiveSession[]> {
-      const [listRes, psRes, inboxResInitial, workersRes, runsRes] = await Promise.all([
-        runOrcaJson(['agent', 'list', '--json']),
-        runOrcaJson(['worktree', 'ps', '--limit', '200', '--json']),
-        runOrcaJson(['orchestration', 'inbox', '--limit', '100', '--full', '--json']),
-        runOrcaJson(['orchestration', 'worker-list', '--limit', '100', '--full', '--json']),
-        runOrcaJson(['orchestration', 'run-list', '--full', '--json'])
+    async listSessions(options?: ListSessionsOptions): Promise<LiveSession[]> {
+      const bypassItemCache = Boolean(options?.bypassItemCache)
+      const pollStartMs = Date.now()
+      // Prefetch expired (or manually refreshed) active Bots in the same parallel Promise.all batch as the core CLIs.
+      const initialBotFetches = prefetchBotNames
+        .filter((bot) => !botItemCache.isTtlFresh(bot, pollStartMs, bypassItemCache))
+        .slice(0, botItemCache.maxFetchesPerPoll)
+
+      const [[listRes, psRes, inboxResInitial, workersRes, runsRes], prefetchedItems] = await Promise.all([
+        Promise.all([
+          runOrcaJson(['agent', 'list', '--json']),
+          runOrcaJson(['worktree', 'ps', '--limit', '200', '--json']),
+          runOrcaJson(['orchestration', 'inbox', '--limit', '100', '--full', '--json']),
+          runOrcaJson(['orchestration', 'worker-list', '--limit', '100', '--full', '--json']),
+          runOrcaJson(['orchestration', 'run-list', '--full', '--json'])
+        ]),
+        Promise.all(initialBotFetches.map(async (bot) => ({ bot, outcome: await fetchBotItemsSafe(bot) })))
       ])
       if (!listRes.ok) throw new Error(listRes.error || '读取对话列表失败')
       if (!psRes.ok) throw new Error(psRes.error || '读取后台子任务状态失败')
@@ -1267,9 +1444,51 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
       ) as RawWorkerRow[]
       const runs = (runsRes.ok ? ((runsRes.result as { runs?: RawRunRow[] } | null)?.runs ?? []) : []) as RawRunRow[]
 
-      // First pass enrichment to identify which active/recent non-Bot chats need a one-time full launch prompt probe.
+      // First pass enrichment to identify active Bots needing P1 items and non-Bot chats needing launch prompt probe.
       const nowMs = Date.now()
       const initialEnriched = applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs)
+
+      // Track active Bots and commit succeeded prefetches; immediately prune inactive/closed Bots from cache.
+      const activeBotKeys = new Set<string>()
+      const nextPrefetchBots: string[] = []
+      const seenPrefetchKeys = new Set<string>()
+      for (const s of initialEnriched) {
+        if (!s.botName || !isBareBotTitle(s.title, s.botName)) continue
+        if (!isSessionActiveForItemFetch(s, options?.activeSessionIds)) continue
+        const botKey = s.botName.trim().toLowerCase()
+        activeBotKeys.add(botKey)
+        if (
+          !seenPrefetchKeys.has(botKey) &&
+          nextPrefetchBots.length < botItemCache.maxFetchesPerPoll &&
+          !extractItemLinkSummary(s.lastAssistantMessage, s.botName)
+        ) {
+          seenPrefetchKeys.add(botKey)
+          nextPrefetchBots.push(s.botName)
+        }
+      }
+      prefetchBotNames = nextPrefetchBots
+
+      const prefetchedKeys = new Set<string>()
+      for (const entry of prefetchedItems) {
+        const botKey = entry.bot.trim().toLowerCase()
+        prefetchedKeys.add(botKey)
+        if (entry.outcome.ok && activeBotKeys.has(botKey)) {
+          const fp = buildBotSessionFingerprint(initialEnriched, entry.bot)
+          botItemCache.set(entry.bot, entry.outcome.items, fp, nowMs)
+        }
+      }
+      botItemCache.pruneInactive(activeBotKeys)
+
+      const extraBotFetches = selectBotsToFetch({
+        sessions: initialEnriched,
+        activeSessionIds: options?.activeSessionIds,
+        cache: botItemCache,
+        nowMs,
+        bypassCache: bypassItemCache,
+        alreadyFetchedCount: initialBotFetches.length,
+        skipBots: prefetchedKeys
+      })
+
       const launchDelegations = new Map<string, ParsedDelegatedLaunchPrompt>()
       const probeQueue: { sid: string; sessionId: string; prompt: string; promptKey: string }[] = []
 
@@ -1293,25 +1512,35 @@ export function createOrcaCliAdapter(): OrcaCliAdapter {
         }
       }
 
-      if (probeQueue.length > 0) {
-        const probed = await Promise.all(
-          probeQueue.map(async (item) => ({
-            ...item,
-            outcome: await probeLaunchDelegation(item.sessionId, item.prompt)
-          }))
-        )
+      if (probeQueue.length > 0 || extraBotFetches.length > 0) {
+        const [probed, extraItems] = await Promise.all([
+          Promise.all(
+            probeQueue.map(async (item) => ({
+              ...item,
+              outcome: await probeLaunchDelegation(item.sessionId, item.prompt)
+            }))
+          ),
+          Promise.all(extraBotFetches.map(async (bot) => ({ bot, outcome: await fetchBotItemsSafe(bot) })))
+        ])
         for (const res of probed) {
           if (res.outcome.ok) {
             launchPromptCache.set(res.sid, { promptKey: res.promptKey, parsed: res.outcome.parsed })
           }
           if (res.outcome.parsed) launchDelegations.set(res.sid, res.outcome.parsed)
         }
+        for (const entry of extraItems) {
+          if (entry.outcome.ok) {
+            const fp = buildBotSessionFingerprint(initialEnriched, entry.bot)
+            botItemCache.set(entry.bot, entry.outcome.items, fp, nowMs)
+          }
+        }
       }
 
-      if (launchDelegations.size === 0) {
+      const cachedBotItems = botItemCache.toReadonlyMap()
+      if (launchDelegations.size === 0 && cachedBotItems.size === 0) {
         return initialEnriched
       }
-      return applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations)
+      return applyWorktreeHierarchy(sessions, worktrees, inboxMessages, nowMs, workers, runs, launchDelegations, cachedBotItems)
     },
 
     async focusBotChat(botName: string, sessionId: string): Promise<{ ok: boolean; error?: string }> {

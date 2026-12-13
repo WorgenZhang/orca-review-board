@@ -51,6 +51,10 @@ export interface LiveSession {
   lastIncomingDelegationAt?: number
   /** Display name of the live Bot or upstream coordinator reviewing this session's delegated turn. */
   delegatedReviewerName?: string
+  /** Short cleaned task summary for bare-Bot sessions (never mutates `title`). */
+  taskSummary?: string
+  /** Full cleaned task summary for hover tooltips on bare-Bot sessions. */
+  taskSummaryFull?: string
 }
 
 export interface ReviewCard {
@@ -65,6 +69,12 @@ export interface ReviewCard {
   /** Direct parent card/session id when nested under a parent task in「进行中」. */
   parentId?: string
   delegatedReviewerName?: string
+  /** Bot name when this card belongs to an Orca Bot session. */
+  botName?: string
+  /** Short cleaned task summary for bare-Bot cards (never mutates `title`). */
+  taskSummary?: string
+  /** Full cleaned task summary for hover tooltips on bare-Bot cards. */
+  taskSummaryFull?: string
   worktreeId: string
   workspace: string
   repo: string

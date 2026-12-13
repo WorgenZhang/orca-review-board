@@ -23,6 +23,7 @@ import {
   reconcileSessions,
   reopenCardToReview
 } from './state'
+import { DEFAULT_SUMMARY_MAX_UNITS, displayWidth } from './summary'
 
 function session(overrides: Partial<LiveSession> = {}): LiveSession {
   return {
@@ -1803,5 +1804,515 @@ describe('review state machine', () => {
       ['child-1']
     )
     assert.equal(byChildWs[0].descendantCount, 1)
+  })
+
+  test('applyWorktreeHierarchy attaches 5-level taskSummary on bare Bot cards without mutating title and preserves non-Bot cards', () => {
+    const rawSessions: LiveSession[] = [
+      // P1 hit via botItemsByBot (child dispatch link + chat id)
+      session({
+        id: 'bot-p1',
+        workspace: 'CoordBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot-p1',
+        title: 'CoordBot',
+        rawState: 'done',
+        lastAssistantMessage: '已派发任务。',
+        updatedAt: 5000
+      }),
+      // Child worker under bot-p1
+      session({
+        id: 'b1000001-0000-4000-8000-000000000001',
+        workspace: 'acme-api',
+        repo: 'acme-api',
+        paneKey: 'pane-worker-p1',
+        title: '任务规格：补充登录接口单测',
+        rawState: 'working',
+        lastAssistantMessage: '',
+        updatedAt: 5100
+      }),
+      // P2 hit via lastAssistantMessage `[...](item:N)`
+      session({
+        id: 'bot-p2',
+        workspace: 'TravelBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot-p2',
+        title: 'TravelBot',
+        rawState: 'done',
+        lastAssistantMessage: '方案已更新在 [欧洲七日行程规划](item:67)，等你审阅。',
+        updatedAt: 4900
+      }),
+      // P5 hit via inbox.subject on handoff mail
+      session({
+        id: 'bot-p5',
+        workspace: 'DocBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot-p5',
+        title: 'DocBot',
+        rawState: 'working',
+        lastAssistantMessage: '',
+        updatedAt: 4800
+      }),
+      // Noise only -> degrades to bare Bot name (no summary)
+      session({
+        id: 'bot-noise',
+        workspace: 'IdleBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot-noise',
+        title: 'IdleBot',
+        rawState: 'done',
+        lastAssistantMessage: '好的',
+        updatedAt: 4700
+      }),
+      // Non-Bot worktree session -> untouched
+      session({
+        id: 'plain-1',
+        workspace: 'web-client',
+        repo: 'web-client',
+        paneKey: 'pane-plain-1',
+        title: 'Fix login redirect',
+        rawState: 'done',
+        lastAssistantMessage: '已完成 [某项记录](item:99)。',
+        updatedAt: 4600
+      })
+    ]
+
+    const worktrees = [
+      {
+        repo: 'Bots',
+        bot: 'CoordBot',
+        displayName: 'CoordBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-p1',
+            paneKey: 'pane-bot-p1',
+            state: 'done',
+            prompt: '请帮我继续处理',
+            activity: { title: 'Home' }
+          }
+        ]
+      },
+      {
+        repo: 'acme-api',
+        displayName: 'acme-api',
+        agents: [
+          {
+            orcaSessionId: 'b1000001-0000-4000-8000-000000000001',
+            paneKey: 'pane-worker-p1',
+            parentPaneKey: 'pane-bot-p1',
+            state: 'working',
+            taskTitle: '任务规格：补充登录接口单测',
+            stateStartedAt: 5050
+          }
+        ]
+      },
+      {
+        repo: 'Bots',
+        bot: 'TravelBot',
+        displayName: 'TravelBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-p2',
+            paneKey: 'pane-bot-p2',
+            state: 'done',
+            prompt: '继续',
+            activity: { title: 'Home' }
+          }
+        ]
+      },
+      {
+        repo: 'Bots',
+        bot: 'DocBot',
+        displayName: 'DocBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-p5',
+            paneKey: 'pane-bot-p5',
+            state: 'working',
+            prompt: '──── From: COORD (bot:CoordBot) (handoff) ────\n请开始执行',
+            activity: { title: 'Home' }
+          }
+        ]
+      },
+      {
+        repo: 'Bots',
+        bot: 'IdleBot',
+        displayName: 'IdleBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-noise',
+            paneKey: 'pane-bot-noise',
+            state: 'done',
+            prompt: '11',
+            activity: { title: 'Home' }
+          }
+        ]
+      }
+    ]
+
+    const inbox = [
+      {
+        id: 'msg_1',
+        type: 'handoff',
+        from_handle: 'bot:CoordBot',
+        to_handle: 'bot:DocBot',
+        subject: '整理 v1.3 发布说明与升级指引',
+        created_at: '2026-12-12T10:00:00Z'
+      }
+    ]
+
+    const workers = [
+      {
+        dispatchId: 'ctx_worker_p1',
+        taskId: 'task_1',
+        runId: 'run_1',
+        resource: { endpointIncarnation: 'structured:b1000001-0000-4000-8000-000000000001' }
+      }
+    ]
+
+    const botItemsByBot = new Map([
+      [
+        'coordbot',
+        [
+          {
+            number: 88,
+            title: '改造审查看板裸 Bot 标题并验证窄侧栏截断效果',
+            status: 'in_progress',
+            chat: { id: 'other-chat-id', kind: 'home', title: 'Home' },
+            links: [{ kind: 'dispatch', ref: 'ctx_worker_p1', state: 'working' }],
+            updatedAt: 5200
+          }
+        ]
+      ]
+    ])
+
+    const enriched = applyWorktreeHierarchy(rawSessions, worktrees, inbox, 6000, workers, [], new Map(), botItemsByBot)
+
+    const p1 = enriched.find((s) => s.id === 'bot-p1')!
+    assert.equal(p1.title, 'CoordBot') // NEVER mutated!
+    assert.equal(p1.botName, 'CoordBot')
+    assert.equal(p1.taskSummaryFull, '改造审查看板裸 Bot 标题并验证窄侧栏截断效果')
+    assert.ok(p1.taskSummary && !p1.taskSummary.includes('…') && !p1.taskSummary.includes('...'))
+    assert.ok(displayWidth(p1.taskSummary) <= DEFAULT_SUMMARY_MAX_UNITS)
+
+    const p2 = enriched.find((s) => s.id === 'bot-p2')!
+    assert.equal(p2.title, 'TravelBot')
+    assert.equal(p2.taskSummary, '欧洲七日行程规划')
+
+    const p5 = enriched.find((s) => s.id === 'bot-p5')!
+    assert.equal(p5.title, 'DocBot')
+    assert.equal(p5.taskSummaryFull, '整理 v1.3 发布说明与升级指引')
+
+    const noise = enriched.find((s) => s.id === 'bot-noise')!
+    assert.equal(noise.title, 'IdleBot')
+    assert.equal(noise.taskSummary, undefined)
+
+    const plain = enriched.find((s) => s.id === 'plain-1')!
+    assert.equal(plain.title, 'Fix login redirect')
+    assert.equal(plain.taskSummary, undefined)
+
+    // buildCards carries botName/taskSummary/taskSummaryFull without mutating card.title
+    const rec = reconcileSessions(emptyStore(), enriched, { now: 6000, seedExistingDoneOnFirstRun: false })
+    const { cards } = buildCards(rec.store, enriched, [])
+    const p1Card = cards.find((c) => c.id === 'bot-p1')!
+    assert.equal(p1Card.title, 'CoordBot')
+    assert.equal(p1Card.botName, 'CoordBot')
+    assert.equal(p1Card.taskSummaryFull, '改造审查看板裸 Bot 标题并验证窄侧栏截断效果')
+    assert.ok(p1Card.taskSummary)
+  })
+
+  test('applyWorktreeHierarchy resolves P3 shared run objective, P3 multi-child stable summary, and P4 activityTitle', () => {
+    const rawSessions: LiveSession[] = [
+      // P3a: multi-child sharing one run -> run.objective
+      session({
+        id: 'bot-run',
+        workspace: 'ReleaseBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot-run',
+        title: 'ReleaseBot',
+        rawState: 'done',
+        lastAssistantMessage: '已启动并行子任务。',
+        updatedAt: 5000
+      }),
+      session({
+        id: 'a1000001-0000-4000-8000-000000000001',
+        workspace: 'repo-a',
+        repo: 'repo-a',
+        paneKey: 'pane-run-w1',
+        title: '子任务一',
+        rawState: 'working',
+        lastAssistantMessage: '',
+        updatedAt: 5200
+      }),
+      session({
+        id: 'a1000002-0000-4000-8000-000000000002',
+        workspace: 'repo-b',
+        repo: 'repo-b',
+        paneKey: 'pane-run-w2',
+        title: '子任务二',
+        rawState: 'working',
+        lastAssistantMessage: '',
+        updatedAt: 5300
+      }),
+      // P3b: multi-child without shared run -> stable earliest child + `等2项`
+      session({
+        id: 'bot-multi',
+        workspace: 'OpsBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot-multi',
+        title: 'OpsBot',
+        rawState: 'done',
+        lastAssistantMessage: '执行中。',
+        updatedAt: 5000
+      }),
+      session({
+        id: 'multi-w1',
+        workspace: 'repo-c',
+        repo: 'repo-c',
+        paneKey: 'pane-multi-w1',
+        title: '任务规格：巡检数据库慢查询',
+        rawState: 'working',
+        lastAssistantMessage: '',
+        updatedAt: 5100
+      }),
+      session({
+        id: 'multi-w2',
+        workspace: 'repo-d',
+        repo: 'repo-d',
+        paneKey: 'pane-multi-w2',
+        title: '任务规格：清理过期构建缓存',
+        rawState: 'working',
+        lastAssistantMessage: '',
+        updatedAt: 5900
+      }),
+      // P4: non-Home activity.title with sender + tag + skill prefix
+      session({
+        id: 'bot-p4',
+        workspace: 'VideoBot',
+        repo: 'Bots',
+        paneKey: 'pane-bot-p4',
+        title: 'VideoBot',
+        rawState: 'done',
+        lastAssistantMessage: '已完成初稿。',
+        updatedAt: 4900
+      })
+    ]
+
+    const worktrees = [
+      {
+        repo: 'Bots',
+        bot: 'ReleaseBot',
+        displayName: 'ReleaseBot',
+        agents: [{ orcaSessionId: 'bot-run', paneKey: 'pane-bot-run', state: 'done', activity: { title: 'Home' } }]
+      },
+      {
+        repo: 'repo-a',
+        displayName: 'repo-a',
+        agents: [{ orcaSessionId: 'a1000001-0000-4000-8000-000000000001', paneKey: 'pane-run-w1', parentPaneKey: 'pane-bot-run', state: 'working', stateStartedAt: 5100 }]
+      },
+      {
+        repo: 'repo-b',
+        displayName: 'repo-b',
+        agents: [{ orcaSessionId: 'a1000002-0000-4000-8000-000000000002', paneKey: 'pane-run-w2', parentPaneKey: 'pane-bot-run', state: 'working', stateStartedAt: 5200 }]
+      },
+      {
+        repo: 'Bots',
+        bot: 'OpsBot',
+        displayName: 'OpsBot',
+        agents: [{ orcaSessionId: 'bot-multi', paneKey: 'pane-bot-multi', state: 'done', activity: { title: 'Home' } }]
+      },
+      {
+        repo: 'repo-c',
+        displayName: 'repo-c',
+        agents: [
+          {
+            orcaSessionId: 'multi-w1',
+            paneKey: 'pane-multi-w1',
+            parentPaneKey: 'pane-bot-multi',
+            state: 'working',
+            taskTitle: '任务规格：巡检数据库慢查询',
+            stateStartedAt: 4000
+          }
+        ]
+      },
+      {
+        repo: 'repo-d',
+        displayName: 'repo-d',
+        agents: [
+          {
+            orcaSessionId: 'multi-w2',
+            paneKey: 'pane-multi-w2',
+            parentPaneKey: 'pane-bot-multi',
+            state: 'working',
+            taskTitle: '任务规格：清理过期构建缓存',
+            stateStartedAt: 4500
+          }
+        ]
+      },
+      {
+        repo: 'Bots',
+        bot: 'VideoBot',
+        displayName: 'VideoBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-p4',
+            paneKey: 'pane-bot-p4',
+            state: 'done',
+            prompt: '继续',
+            activity: { title: 'Alice: [脚本] /draft 编写产品演示分镜' }
+          }
+        ]
+      }
+    ]
+
+    const workers = [
+      { dispatchId: 'ctx_rw1', runId: 'run_rel_1', resource: { endpointIncarnation: 'structured:a1000001-0000-4000-8000-000000000001' } },
+      { dispatchId: 'ctx_rw2', runId: 'run_rel_1', resource: { endpointIncarnation: 'structured:a1000002-0000-4000-8000-000000000002' } }
+    ]
+    const runs = [{ id: 'run_rel_1', objective: '完成灰度发布前接口压测与回滚演练', coordinator_handle: 'bot:ReleaseBot' }]
+
+    const enriched = applyWorktreeHierarchy(rawSessions, worktrees, [], 6000, workers, runs)
+
+    const p3Run = enriched.find((s) => s.id === 'bot-run')!
+    assert.equal(p3Run.title, 'ReleaseBot')
+    assert.equal(p3Run.taskSummaryFull, '完成灰度发布前接口压测与回滚演练')
+
+    const p3Multi = enriched.find((s) => s.id === 'bot-multi')!
+    assert.equal(p3Multi.title, 'OpsBot')
+    assert.equal(p3Multi.taskSummaryFull, '巡检数据库慢查询等2项')
+
+    const p4 = enriched.find((s) => s.id === 'bot-p4')!
+    assert.equal(p4.title, 'VideoBot')
+    assert.equal(p4.taskSummary, '产品演示分镜')
+    assert.equal(p4.taskSummaryFull, '编写产品演示分镜')
+  })
+
+  test('applyWorktreeHierarchy prefers current-turn outcome/prompt over stale activityTitle on reused chats and preserves raw child title', () => {
+    const rawSessions: LiveSession[] = [
+      // Reused chat in done/review state: fresh outcome beats stale activityTitle
+      session({
+        id: 'bot-reused-review',
+        workspace: 'MediaBot',
+        repo: 'Bots',
+        paneKey: 'pane-media-1',
+        title: 'MediaBot',
+        rawState: 'done',
+        lastAssistantMessage: '已完成 alpha-video Skill 画面连续性升级。之前的问题是只引用了人物图片。',
+        updatedAt: 9000
+      }),
+      // Reused chat in working state with fresh prompt: prompt beats stale activityTitle and ignores old reply
+      session({
+        id: 'bot-reused-working-prompt',
+        workspace: 'DevBot',
+        repo: 'Bots',
+        paneKey: 'pane-dev-1',
+        title: 'DevBot',
+        rawState: 'working',
+        lastAssistantMessage: '已完成上一轮旧任务汇总。',
+        updatedAt: 9100
+      }),
+      // Reused chat in working state with continuation prompt: falls back to cleaned activityTitle
+      session({
+        id: 'bot-reused-working-cont',
+        workspace: 'DocBot',
+        repo: 'Bots',
+        paneKey: 'pane-doc-1',
+        title: 'DocBot',
+        rawState: 'working',
+        lastAssistantMessage: '已完成上一轮草稿。',
+        updatedAt: 9200
+      }),
+      // Child worker with template prefix keeps raw title intact in data layer
+      session({
+        id: 'worker-prefixed-1',
+        workspace: 'web-client',
+        repo: 'web-client',
+        paneKey: 'pane-worker-1',
+        title: '任务规格：优化侧栏父子标题宽度',
+        rawState: 'working',
+        lastAssistantMessage: '',
+        updatedAt: 9300
+      })
+    ]
+
+    const worktrees = [
+      {
+        repo: 'Bots',
+        bot: 'MediaBot',
+        displayName: 'MediaBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-reused-review',
+            paneKey: 'pane-media-1',
+            state: 'done',
+            prompt: '继续',
+            activity: { title: '现在做 AI 产品演示脚本' }
+          }
+        ]
+      },
+      {
+        repo: 'Bots',
+        bot: 'DevBot',
+        displayName: 'DevBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-reused-working-prompt',
+            paneKey: 'pane-dev-1',
+            state: 'working',
+            prompt: '请帮我修复导出报表编码异常',
+            activity: { title: '现在做旧版仪表盘' }
+          }
+        ]
+      },
+      {
+        repo: 'Bots',
+        bot: 'DocBot',
+        displayName: 'DocBot',
+        agents: [
+          {
+            orcaSessionId: 'bot-reused-working-cont',
+            paneKey: 'pane-doc-1',
+            state: 'working',
+            prompt: '按推荐改',
+            activity: { title: '现在做季度发布说明文档' }
+          }
+        ]
+      },
+      {
+        repo: 'web-client',
+        displayName: 'web-client',
+        agents: [
+          {
+            orcaSessionId: 'worker-prefixed-1',
+            paneKey: 'pane-worker-1',
+            state: 'working',
+            taskTitle: '任务规格：优化侧栏父子标题宽度'
+          }
+        ]
+      }
+    ]
+
+    const enriched = applyWorktreeHierarchy(rawSessions, worktrees, [], 10_000)
+
+    const reviewBot = enriched.find((s) => s.id === 'bot-reused-review')!
+    assert.equal(reviewBot.title, 'MediaBot')
+    assert.equal(reviewBot.taskSummary, 'alpha-video Skill升级')
+    assert.equal(reviewBot.taskSummaryFull, 'alpha-video Skill 画面连续性升级')
+
+    const workingPromptBot = enriched.find((s) => s.id === 'bot-reused-working-prompt')!
+    assert.equal(workingPromptBot.title, 'DevBot')
+    assert.equal(workingPromptBot.taskSummary, '导出报表编码异常修复')
+    assert.equal(workingPromptBot.taskSummaryFull, '修复导出报表编码异常')
+
+    const workingContBot = enriched.find((s) => s.id === 'bot-reused-working-cont')!
+    assert.equal(workingContBot.title, 'DocBot')
+    assert.equal(workingContBot.taskSummaryFull, '季度发布说明文档')
+
+    const child = enriched.find((s) => s.id === 'worker-prefixed-1')!
+    assert.equal(child.title, '任务规格：优化侧栏父子标题宽度')
+
+    const rec = reconcileSessions(emptyStore(), enriched, { now: 10_000, seedExistingDoneOnFirstRun: false })
+    const { cards } = buildCards(rec.store, enriched, [])
+    const childCard = cards.find((c) => c.id === 'worker-prefixed-1')!
+    assert.equal(childCard.title, '任务规格：优化侧栏父子标题宽度')
   })
 })
